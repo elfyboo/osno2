@@ -11,6 +11,7 @@ ratatui = { version = "0.30.1", features = ["crossterm", "macros", "all-widgets"
 # Async Infrastructure & Channel Communication
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "fs", "time", "sync"] }
 crossbeam-channel = "0.5.15"
+iceoryx2 = "=0.10.1"
 
 # Audio Core & Decoding
 cpal = "0.17.3"

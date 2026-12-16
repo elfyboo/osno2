@@ -1,47 +1,279 @@
-use std::env;
-use std::process::{Command, Stdio};
+use std::{
+    env, io,
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use osno2::alpha::{
+    ipc::{request_command, request_status},
+    model::{MODEL_SERVICE_NAME, PLAYBACK_SERVICE_NAME},
+    protocol::{Command as AlphaCommand, Request},
+};
+
+const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(8);
+const SERVICE_STOP_GRACE: Duration = Duration::from_secs(2);
+
+#[cfg(windows)]
+struct ProcessJob {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+#[cfg(not(windows))]
+struct ProcessJob;
+
+#[cfg(windows)]
+impl ProcessJob {
+    fn new() -> io::Result<Self> {
+        use windows::Win32::{
+            Foundation::CloseHandle,
+            System::JobObjects::{
+                CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+        };
+
+        let handle = unsafe { CreateJobObjectW(None, None) }
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Err(error) = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of_val(&info) as u32,
+            )
+        } {
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(io::Error::other(error.to_string()));
+        }
+
+        Ok(Self { handle })
+    }
+
+    fn assign(&self, child: &Child) -> io::Result<()> {
+        use windows::Win32::System::{
+            JobObjects::AssignProcessToJobObject,
+            Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
+        };
+
+        let process =
+            unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, child.id()) }
+                .map_err(|error| io::Error::other(error.to_string()))?;
+        let assign_result = unsafe { AssignProcessToJobObject(self.handle, process) };
+        let close_result = unsafe { windows::Win32::Foundation::CloseHandle(process) };
+        assign_result.map_err(|error| io::Error::other(error.to_string()))?;
+        close_result.map_err(|error| io::Error::other(error.to_string()))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.handle) };
+    }
+}
+
+#[cfg(not(windows))]
+impl ProcessJob {
+    fn new() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    fn assign(&self, _child: &Child) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let current_exe = env::current_exe()?;
+    let job = ProcessJob::new()?;
     let paths = crate::config::paths::AppPaths::resolve();
     seed_wezterm_config(&paths.wezterm_config())?;
+    let wezterm_path = which::which("wezterm").map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("WezTerm was not found on PATH ({error}); install WezTerm to launch osno2"),
+        )
+    })?;
 
-    match which::which("wezterm") {
-        Ok(wezterm_path) => {
-            #[cfg(target_os = "windows")]
-            {
-                let config_path = paths.config_dir.join("wezterm.lua");
+    let mut playback = ServiceProcess::spawn(&current_exe, &job, |command| {
+        command.args(["--alpha-playback", "--alpha-service", PLAYBACK_SERVICE_NAME]);
+    })?;
+    let mut model = ServiceProcess::spawn(&current_exe, &job, |command| {
+        command
+            .args([
+                "--alpha-model",
+                "--alpha-service",
+                MODEL_SERVICE_NAME,
+                "--alpha-playback-service",
+                PLAYBACK_SERVICE_NAME,
+                "--alpha-database",
+            ])
+            .arg(paths._index_db());
+    })?;
 
-                // 1. Build the exact argument array WezTerm needs
-                let args: &[&std::ffi::OsStr] = &[
-                    std::ffi::OsStr::new("start"),
-                    std::ffi::OsStr::new("--no-auto-connect"),
-                    std::ffi::OsStr::new("--"),
-                    current_exe.as_os_str(),
-                    std::ffi::OsStr::new("--worker"),
-                ];
+    wait_for_services(&mut model, &mut playback)?;
+    let terminal_result =
+        launch_wezterm(&wezterm_path, &current_exe, &paths.wezterm_config(), &job);
+    stop_services(&mut model, &mut playback);
+    terminal_result
+}
 
-                // 2. Set the environment variable explicitly since Win32's CreateProcessW
-                // inherits the current environment block by default.
-                unsafe {
-                    std::env::set_var("WEZTERM_CONFIG_FILE", &config_path);
-                }
+struct ServiceProcess {
+    child: Option<Child>,
+}
 
-                spawn_supervised(&wezterm_path, args)?;
-            }
-
-            #[cfg(not(target_os = "windows"))]
-            {
-                // Fall back to standard spawning for Linux/macOS
-                spawn_wezterm(&wezterm_path, &current_exe)?;
-            }
+impl ServiceProcess {
+    fn spawn<F>(program: &Path, job: &ProcessJob, configure: F) -> io::Result<Self>
+    where
+        F: FnOnce(&mut Command),
+    {
+        let mut command = Command::new(program);
+        configure(&mut command);
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        if let Err(error) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
         }
-        Err(_) => {
-            eprintln!("⚠ WezTerm not found on PATH. Running in fallback terminal mode.");
-            eprintln!("  Install WezTerm: https://wezfurlong.org/wezterm/installation.html");
-            fallback_worker(&current_exe)?
+        Ok(Self { child: Some(child) })
+    }
+
+    fn is_running(&mut self) -> io::Result<bool> {
+        Ok(self
+            .child
+            .as_mut()
+            .expect("child is present")
+            .try_wait()?
+            .is_none())
+    }
+
+    fn stop(&mut self, grace: Duration) {
+        let Some(child) = &mut self.child else {
+            return;
+        };
+        let deadline = Instant::now() + grace;
+        loop {
+            if child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+impl Drop for ServiceProcess {
+    fn drop(&mut self) {
+        self.stop(Duration::ZERO);
+    }
+}
+
+fn wait_for_services(
+    model: &mut ServiceProcess,
+    playback: &mut ServiceProcess,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + SERVICE_START_TIMEOUT;
+
+    loop {
+        if !playback.is_running()? {
+            return Err(io::Error::other("Playback service exited during startup").into());
+        }
+        if !model.is_running()? {
+            return Err(io::Error::other("Model service exited during startup").into());
+        }
+
+        let last_error = match request_status(
+            MODEL_SERVICE_NAME,
+            next_request_id(),
+            Duration::from_millis(150),
+        ) {
+            Ok(response) => match response.result {
+                Ok(_) => return Ok(()),
+                Err(error) => error,
+            },
+            Err(error) => error.to_string(),
+        };
+
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("osno2 services did not become ready: {last_error}"),
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn stop_services(model: &mut ServiceProcess, playback: &mut ServiceProcess) {
+    let _ = request_command(
+        MODEL_SERVICE_NAME,
+        Request {
+            request_id: next_request_id(),
+            command: AlphaCommand::Shutdown,
+        },
+        SERVICE_STOP_GRACE,
+    );
+    model.stop(SERVICE_STOP_GRACE);
+
+    let _ = request_command(
+        PLAYBACK_SERVICE_NAME,
+        Request {
+            request_id: next_request_id(),
+            command: AlphaCommand::Shutdown,
+        },
+        SERVICE_STOP_GRACE,
+    );
+    playback.stop(SERVICE_STOP_GRACE);
+}
+
+fn next_request_id() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+fn launch_wezterm(
+    wezterm_path: &Path,
+    current_exe: &Path,
+    config_path: &Path,
+    job: &ProcessJob,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "windows")]
+    {
+        let args: &[&std::ffi::OsStr] = &[
+            std::ffi::OsStr::new("start"),
+            std::ffi::OsStr::new("--no-auto-connect"),
+            std::ffi::OsStr::new("--"),
+            current_exe.as_os_str(),
+            std::ffi::OsStr::new("--alpha-ui"),
+        ];
+        unsafe {
+            std::env::set_var("WEZTERM_CONFIG_FILE", config_path);
+        }
+        spawn_supervised(wezterm_path, args, job)?;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = job;
+        spawn_wezterm(wezterm_path, current_exe, config_path)?;
+    }
+
     Ok(())
 }
 
@@ -56,33 +288,27 @@ fn seed_wezterm_config(dest: &std::path::Path) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
 fn spawn_wezterm(
-    wezterm_path: &std::path::Path,
-    current_exe: &std::path::Path,
+    wezterm_path: &Path,
+    current_exe: &Path,
+    config_path: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let config_path = crate::config::paths::AppPaths::resolve()
-        .config_dir
-        .join("wezterm.lua");
-
-    Command::new(wezterm_path)
+    let status = Command::new(wezterm_path)
         .arg("start")
         .arg("--no-auto-connect")
         .arg("--")
         .arg(current_exe)
-        .arg("--worker")
-        .env("WEZTERM_CONFIG_FILE", &config_path)
+        .arg("--alpha-ui")
+        .env("WEZTERM_CONFIG_FILE", config_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
-
-    Ok(())
-}
-
-fn fallback_worker(current_exe: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    let mut child = Command::new(current_exe).arg("--worker").spawn()?;
-
-    child.wait()?;
+        .spawn()?
+        .wait()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("WezTerm exited with {status}")).into());
+    }
     Ok(())
 }
 
@@ -90,16 +316,13 @@ fn fallback_worker(current_exe: &std::path::Path) -> Result<(), Box<dyn std::err
 fn spawn_supervised(
     program: &std::path::Path,
     args: &[&std::ffi::OsStr],
+    job: &ProcessJob,
 ) -> windows::core::Result<()> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
     use windows::Win32::System::Threading::{
         CREATE_SUSPENDED, CreateProcessW, INFINITE, PROCESS_INFORMATION, ResumeThread,
-        STARTUPINFOW, WaitForSingleObject,
+        STARTUPINFOW, TerminateProcess, WaitForSingleObject,
     };
     use windows::core::PWSTR;
 
@@ -114,46 +337,50 @@ fn spawn_supervised(
     };
     let mut process_info = PROCESS_INFORMATION::default();
 
-    unsafe {
-        CreateProcessW(
-            None,
-            Some(PWSTR(cmdline.as_mut_ptr())),
-            None,
-            None,
-            false,
-            CREATE_SUSPENDED,
-            None,
-            None,
-            &startup_info,
-            &mut process_info,
-        )?;
+    let result = unsafe {
+        (|| -> windows::core::Result<()> {
+            CreateProcessW(
+                None,
+                Some(PWSTR(cmdline.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_SUSPENDED,
+                None,
+                None,
+                &startup_info,
+                &mut process_info,
+            )?;
 
-        let job = CreateJobObjectW(None, None)?;
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const _,
-            std::mem::size_of_val(&info) as u32,
-        )?;
+            // Keep the process suspended until it is assigned to the shared
+            // kill-on-close job used by Model and Playback.
+            AssignProcessToJobObject(job.handle, process_info.hProcess)?;
+            if ResumeThread(process_info.hThread) == u32::MAX {
+                return Err(windows::core::Error::from_thread());
+            }
+            CloseHandle(process_info.hThread)?;
+            process_info.hThread = HANDLE::default();
 
-        // Suspended process can't spawn anything yet -- guaranteed to join
-        // the job before it, or any descendant, runs.
-        AssignProcessToJobObject(job, process_info.hProcess)?;
-        ResumeThread(process_info.hThread);
-        CloseHandle(process_info.hThread);
+            WaitForSingleObject(process_info.hProcess, INFINITE);
+            CloseHandle(process_info.hProcess)?;
+            process_info.hProcess = HANDLE::default();
+            Ok(())
+        })()
+    };
 
-        // Block until wezterm-gui exits, however it exits.
-        WaitForSingleObject(process_info.hProcess, INFINITE);
-        CloseHandle(process_info.hProcess);
-
-        // Last handle to the job closes here -- kills any survivors
-        // (osno2-worker, OpenConsole.exe, the shell) in one shot.
-        CloseHandle(job);
+    if result.is_err() {
+        unsafe {
+            if !process_info.hProcess.is_invalid() {
+                let _ = TerminateProcess(process_info.hProcess, 1);
+                let _ = CloseHandle(process_info.hProcess);
+            }
+            if !process_info.hThread.is_invalid() {
+                let _ = CloseHandle(process_info.hThread);
+            }
+        }
     }
 
-    Ok(())
+    result
 }
 
 fn build_command_line(program: &std::path::Path, args: &[&std::ffi::OsStr]) -> String {
