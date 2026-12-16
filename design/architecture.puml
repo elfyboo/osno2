@@ -1,0 +1,215 @@
+@startuml osno2_components
+left to right direction
+skinparam componentStyle rectangle
+
+title osno2 — Component Architecture
+
+actor Developer
+
+component "Session supervisor\nlauncher / lifecycle owner" as Supervisor
+component "WezTerm host\nLua startup + native mux" as WezTerm
+component "Status panel process\nRatatui, top pane" as UI
+component "Native shell process\nbottom pane" as Shell
+component "osno2 CLI controller\none process per command" as CLI
+
+package "Model service process" {
+  component "Command and state coordinator" as Model
+  component "Library service" as Library
+  component "Scanner and watcher" as Scanner
+}
+
+package "Playback process" {
+  component "Playback controller" as Playback
+  component "Symphonia decoder" as Decoder
+  component "CPAL output" as Output
+}
+
+database "redb\nauthoritative library index" as Redb
+folder "Metadata sidecars" as Sidecars
+
+Developer --> Shell : ordinary shell input/output
+Shell --> CLI : invokes osno2 subcommand
+Supervisor --> WezTerm : start dedicated instance / wait for exit
+Supervisor --> Model : start / orderly stop
+Supervisor --> Playback : start / stop fallback
+WezTerm --> UI : launch top pane
+WezTerm --> Shell : launch native shell pane\nfocus shell
+
+CLI --> Model : command request / response\niceoryx2
+UI --> Model : request snapshot + subscribe\niceoryx2
+UI --> Model : periodic liveness lease\niceoryx2
+Model --> UI : state and library updates\niceoryx2
+Model --> Playback : playback control / stop on UI lease loss\niceoryx2
+Playback --> Model : playback status / position\niceoryx2
+
+Model --> Library : validated library operations
+Scanner --> Library : discovered files and metadata
+Library --> Redb : read/write; single owner
+Library --> Sidecars : read/write synchronized records
+Playback --> Decoder : decode selected audio
+Decoder --> Output : decoded audio frames
+
+note bottom of Model
+The Model process is the only redb writer and the only owner
+of library mutations. CLI and UI do not open the database.
+If UI liveness expires, Model stops Playback but remains
+available to the native shell's CLI.
+end note
+
+note bottom of Playback
+Audio callbacks do not perform IPC, file I/O, decoding,
+or UI work.
+end note
+
+note bottom of WezTerm
+WezTerm owns the shell, terminal rendering, and pane layout.
+osno2 does not parse shell terminal output.
+end note
+@enduml
+
+@startuml osno2_deployment
+title osno2 — Deployment Architecture
+
+node "Windows user session\n(alpha target)" {
+  artifact "osno2 launcher\nSession supervisor" as Supervisor
+
+  node "Dedicated WezTerm GUI instance" as WezTerm {
+    artifact "osno2-managed Lua startup config" as Lua
+
+    node "Top pane" as TopPane {
+      artifact "osno2 status UI process" as UI
+    }
+
+    node "Main pane" as ShellPane {
+      artifact "User's configured shell" as Shell
+      artifact "Transient osno2 CLI process" as CLI
+    }
+  }
+
+  node "Model service process" as ModelProcess {
+    artifact "Command/state coordinator" as Model
+    artifact "Library service + scanner/watcher" as Library
+    database "redb index" as Redb
+    folder "Metadata sidecars" as Sidecars
+  }
+
+  node "Playback service process" as PlaybackProcess {
+    artifact "Symphonia decoder + CPAL output" as Playback
+  }
+}
+
+Supervisor --> WezTerm : starts dedicated GUI; monitors lifetime
+Supervisor --> ModelProcess : starts / shutdown request
+Supervisor --> PlaybackProcess : starts / shutdown fallback
+Lua --> UI : launches status pane
+Lua --> Shell : launches native shell pane
+Shell --> CLI : normal command invocation
+CLI --> Model : iceoryx2 request/response
+UI --> Model : snapshot, subscription, liveness lease
+Model --> Playback : controls / stop on UI lease loss
+Playback --> Model : playback status
+Library --> Redb : sole writer
+Library --> Sidecars : reads/writes
+
+note right of Supervisor
+One active player session per user for alpha.
+A second launch should reuse/focus the existing session when
+reliable; otherwise fail clearly rather than start duplicate
+Model and Playback processes.
+end note
+
+note bottom of WezTerm
+Lua creates the top status pane and native shell pane,
+then gives focus to the shell. The shell stays usable if
+an osno2 process fails.
+end note
+@enduml
+
+@startuml osno2_command_flow
+autonumber
+title osno2 — Shell Command and Playback Flow
+
+actor Developer
+participant "WezTerm native shell" as Shell
+participant "osno2 CLI controller" as CLI
+participant "Model service" as Model
+database "redb" as Redb
+participant "Playback process" as Playback
+participant "Status UI" as UI
+
+Developer -> Shell : osno2 play <query-or-path>
+Shell -> CLI : start transient command process
+CLI -> Model : PlayRequest(query/path, request_id)
+Model -> Redb : resolve track / update last-played state
+Redb --> Model : track ID + model-owned metadata
+Model -> Playback : LoadTrack(track ID, resolved path)
+Playback --> Model : accepted / unavailable
+Playback -> Model : playback state and position updates
+Model -> Redb : persist state where required
+Model -> UI : publish current track/status update
+Model --> CLI : command result or actionable error
+CLI --> Shell : stdout/stderr
+
+note over CLI,Model
+IPC carries compact protocol messages, not Rust domain objects.
+The Model owns command validation and database access.
+end note
+@enduml
+
+@startuml osno2_session_lifecycle
+autonumber
+title osno2 — Session Lifecycle and Failure Handling
+
+actor Developer
+participant "Session supervisor" as Supervisor
+participant "WezTerm GUI" as WezTerm
+participant "Lua startup/lifecycle config" as Lua
+participant "Native shell pane" as Shell
+participant "Status UI pane" as UI
+participant "Model service" as Model
+participant "Playback process" as Playback
+
+Developer -> Supervisor : launch osno2
+Supervisor -> Model : start Model service
+Supervisor -> Playback : start Playback process
+Supervisor -> WezTerm : start dedicated GUI instance
+WezTerm -> Lua : evaluate app-scoped config / startup event
+Lua -> UI : create top status pane
+Lua -> Shell : create native shell pane
+Lua -> Shell : focus shell
+UI -> Model : begin liveness lease
+
+alt UI process exits; shell and WezTerm remain open
+  Model -> Playback : StopPlayback (UI lease expired)
+  Playback --> Model : stopped
+  note over Shell,Model
+  The shell remains usable and the Model remains available
+  to CLI commands, including an explicit stop request.
+  end note
+else Shell pane exits; WezTerm remains open
+  Lua -> Supervisor : ShellExited(session_id)
+  Supervisor -> Model : stop session / shell-aborted reason
+  Model -> UI : final ShellAborted status
+  Model -> Playback : StopAndShutdown
+  Playback --> Model : stopped
+  Model --> Supervisor : shutdown complete
+  note over UI,WezTerm
+  UI remains visible with the aborted status until the
+  user closes the dedicated WezTerm window.
+  end note
+else Dedicated WezTerm window closes
+  WezTerm --> Supervisor : GUI process exits
+  Supervisor -> Model : graceful shutdown
+  Model -> Playback : StopAndShutdown
+  Playback --> Model : stopped
+  Model --> Supervisor : shutdown complete
+  Supervisor -> Playback : force-reap after grace timeout, if needed
+  Supervisor -> Model : force-reap after grace timeout, if needed
+end
+
+note over Lua,Supervisor
+The documented WezTerm mux event list has no pane-exited callback.
+Prototype a Lua pane-liveness watcher using documented mux pane lookup;
+do not assume this lifecycle hook exists until verified.
+end note
+@enduml
