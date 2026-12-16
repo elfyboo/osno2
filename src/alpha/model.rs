@@ -6,12 +6,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use iceoryx2::prelude::*;
-
 use super::{
     decoder::AudioDecoder,
     ipc::request_command,
     protocol::{Command, MAX_FRAME_BYTES, Request, Response},
+    runtime::create_node,
     state::{PlaybackStatus, SessionState},
     store::{SessionStore, StoreError},
 };
@@ -351,7 +350,7 @@ pub fn run_service(
     playback_service_name: &str,
     database_path: &Path,
 ) -> ModelResult<()> {
-    let node = NodeBuilder::new().create::<ipc::Service>()?;
+    let node = create_node()?;
     let name = service_name.try_into()?;
     let service = node
         .service_builder(&name)

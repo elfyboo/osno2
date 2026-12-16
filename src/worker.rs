@@ -57,7 +57,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _guard = rt.enter();
     let mut terminal = setup_terminal()?;
 
-    let app_paths = crate::config::paths::AppPaths::resolve();
+    let app_paths = osno2::config::paths::AppPaths::resolve();
     let db = redb::Database::create(app_paths.config_dir.join("library/index.db"))?;
     let library_service = LibraryService::new(
         db,

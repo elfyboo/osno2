@@ -1,3 +1,4 @@
+-- osno2-managed-wezterm-config:v1
 local wezterm = require("wezterm")
 local mux = wezterm.mux
 
@@ -11,8 +12,8 @@ local config = {
     enable_tab_bar = false,
     exit_behavior = "Close",
     scrollback_lines = 5000,
-    initial_cols = 220,
-    initial_rows = 50,
+    initial_cols = 120,
+    initial_rows = 32,
     status_update_interval = 1000,
     window_padding = {
         left = 0, right = 0, top = 0, bottom = 0,
@@ -29,12 +30,12 @@ wezterm.on("gui-startup", function(cmd)
         return
     end
 
-    local tab, shell_pane, window = mux.spawn_window {}
     osno2_exe = status_args[1]
+    local tab, shell_pane, window = mux.spawn_window {}
     shell_pane_id = shell_pane:pane_id()
     shell_pane:split {
         direction = "Top",
-        size = 0.18,
+        size = 8,
         args = status_args,
     }
     shell_pane:activate()

@@ -1,5 +1,5 @@
 pub mod audio;
-mod config;
+
 pub mod core;
 pub mod fs;
 mod launcher;
@@ -87,7 +87,7 @@ fn main() {
             .into()),
         }
     } else if cli.alpha_model {
-        let paths = config::paths::AppPaths::resolve();
+        let paths = osno2::config::paths::AppPaths::resolve();
         let model_service = cli
             .alpha_service
             .as_deref()

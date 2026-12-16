@@ -91,7 +91,7 @@ impl ProcessJob {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let current_exe = env::current_exe()?;
     let job = ProcessJob::new()?;
-    let paths = crate::config::paths::AppPaths::resolve();
+    let paths = osno2::config::paths::AppPaths::resolve();
     seed_wezterm_config(&paths.wezterm_config())?;
     let wezterm_path = which::which("wezterm").map_err(|error| {
         io::Error::new(
@@ -256,15 +256,14 @@ fn launch_wezterm(
     #[cfg(target_os = "windows")]
     {
         let args: &[&std::ffi::OsStr] = &[
+            std::ffi::OsStr::new("--config-file"),
+            config_path.as_os_str(),
             std::ffi::OsStr::new("start"),
             std::ffi::OsStr::new("--no-auto-connect"),
             std::ffi::OsStr::new("--"),
             current_exe.as_os_str(),
             std::ffi::OsStr::new("--alpha-ui"),
         ];
-        unsafe {
-            std::env::set_var("WEZTERM_CONFIG_FILE", config_path);
-        }
         spawn_supervised(wezterm_path, args, job)?;
     }
 
@@ -278,12 +277,28 @@ fn launch_wezterm(
 }
 
 fn seed_wezterm_config(dest: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    const MANAGED_MARKER: &str = "-- osno2-managed-wezterm-config:v1";
+    let lua = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/wezterm.lua"));
+
     if dest.exists() {
+        let current = std::fs::read_to_string(dest)?;
+        if !current.starts_with(MANAGED_MARKER) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "refusing to overwrite a non-osno2 WezTerm config at {}; remove or rename it to let osno2 create its dedicated config",
+                    dest.display()
+                ),
+            )
+            .into());
+        }
+        if current != lua {
+            std::fs::write(dest, lua)?;
+        }
         return Ok(());
     }
 
-    // Embedded at compile time -- no external file dependency at runtime
-    let lua = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/wezterm.lua"));
+    // Embedded at compile time -- no external file dependency at runtime.
     std::fs::write(dest, lua)?;
     Ok(())
 }
@@ -295,12 +310,13 @@ fn spawn_wezterm(
     config_path: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let status = Command::new(wezterm_path)
+        .arg("--config-file")
+        .arg(config_path)
         .arg("start")
         .arg("--no-auto-connect")
         .arg("--")
         .arg(current_exe)
         .arg("--alpha-ui")
-        .env("WEZTERM_CONFIG_FILE", config_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -399,4 +415,65 @@ fn build_command_line(program: &std::path::Path, args: &[&std::ffi::OsStr]) -> S
         out.push_str(&quote(arg));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use super::seed_wezterm_config;
+
+    struct TempDirectory(PathBuf);
+
+    impl TempDirectory {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "osno2-wezterm-config-{}-{nonce}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temporary config directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn seeds_and_refreshes_only_osno2_managed_config_files() {
+        let temp_dir = TempDirectory::new();
+        let config = temp_dir.0.join("wezterm-osno2.lua");
+        fs::write(&config, "-- osno2-managed-wezterm-config:v1\nold config").unwrap();
+
+        seed_wezterm_config(&config).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(config).unwrap(),
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/wezterm.lua"))
+        );
+    }
+
+    #[test]
+    fn does_not_overwrite_an_unmanaged_config_file() {
+        let temp_dir = TempDirectory::new();
+        let config = temp_dir.0.join("wezterm-osno2.lua");
+        fs::write(&config, "return { font_size = 15 }").unwrap();
+
+        assert!(seed_wezterm_config(&config).is_err());
+        assert_eq!(
+            fs::read_to_string(config).unwrap(),
+            "return { font_size = 15 }"
+        );
+    }
 }

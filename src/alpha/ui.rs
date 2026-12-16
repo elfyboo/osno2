@@ -3,15 +3,24 @@ use std::{error::Error, io, thread, time::Duration};
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
+    layout::{Constraint, Layout, Rect},
     style::{Color, Style},
     text::Line,
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph},
 };
 
 use super::{ipc::request_model_command, model::MODEL_SERVICE_NAME, protocol::Command};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(750);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn content_areas(area: Rect) -> (Rect, Rect) {
+    let content = Block::default().borders(Borders::ALL).inner(area);
+    let art_width = content.height.min(content.width);
+    let columns =
+        Layout::horizontal([Constraint::Length(art_width), Constraint::Min(0)]).split(content);
+    (columns[0], columns[1])
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct PanelStatus {
@@ -97,16 +106,24 @@ pub fn run_status_panel() -> Result<(), Box<dyn Error>> {
                 ),
             };
 
-            let panel = Paragraph::new(lines)
-                .style(Style::default().fg(Color::White))
-                .wrap(Wrap { trim: true })
-                .block(
-                    Block::default()
-                        .title(title)
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(color)),
-                );
-            frame.render_widget(panel, frame.area());
+            let area = frame.area();
+            let panel = Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(color));
+            let (art_area, text_area) = content_areas(area);
+
+            frame.render_widget(panel, area);
+            frame.render_widget(
+                Block::bordered()
+                    .title(" ART ")
+                    .border_style(Style::default().fg(Color::DarkGray)),
+                art_area,
+            );
+            frame.render_widget(
+                Paragraph::new(lines).style(Style::default().fg(Color::White)),
+                text_area,
+            );
         })?;
 
         thread::sleep(POLL_INTERVAL);
@@ -115,7 +132,9 @@ pub fn run_status_panel() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PanelStatus, parse_status};
+    use ratatui::layout::Rect;
+
+    use super::{PanelStatus, content_areas, parse_status};
 
     #[test]
     fn parses_status_snapshot_and_preserves_semicolons_in_track_path() {
@@ -135,5 +154,26 @@ mod tests {
     #[test]
     fn rejects_incomplete_status_snapshots() {
         assert_eq!(parse_status("state=playing"), None);
+    }
+
+    #[test]
+    fn album_art_remains_square_and_text_gets_remaining_width() {
+        let (art, text) = content_areas(Rect::new(0, 0, 120, 8));
+
+        assert_eq!(art.width, 6);
+        assert_eq!(art.height, 6);
+        assert_eq!(text.x, art.right());
+        assert_eq!(text.height, 6);
+        assert_eq!(text.width, 112);
+    }
+
+    #[test]
+    fn horizontal_resize_clips_text_area_without_changing_panel_height() {
+        let (art, text) = content_areas(Rect::new(0, 0, 30, 8));
+
+        assert_eq!(art.width, art.height);
+        assert_eq!(art.height, 6);
+        assert_eq!(text.height, 6);
+        assert_eq!(text.width, 22);
     }
 }

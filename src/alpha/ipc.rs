@@ -5,9 +5,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use iceoryx2::prelude::*;
-
-use super::protocol::{Command, MAX_FRAME_BYTES, Request, Response};
+use super::{
+    protocol::{Command, MAX_FRAME_BYTES, Request, Response},
+    runtime::create_node,
+};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -17,7 +18,7 @@ type IpcResult<T> = Result<T, Box<dyn Error>>;
 /// Runs a one-request Model service instance, primarily for process-boundary smoke tests.
 /// Production supervision will own the long-lived Model process lifecycle.
 pub fn run_model_once(service_name: &str) -> IpcResult<()> {
-    let node = NodeBuilder::new().create::<ipc::Service>()?;
+    let node = create_node()?;
     let name = service_name.try_into()?;
     let service = node
         .service_builder(&name)
@@ -60,7 +61,7 @@ pub fn request_command(
     timeout: Duration,
 ) -> IpcResult<Response> {
     let request_id = request.request_id;
-    let node = NodeBuilder::new().create::<ipc::Service>()?;
+    let node = create_node()?;
     let name = service_name.try_into()?;
     let service = node
         .service_builder(&name)

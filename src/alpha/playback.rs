@@ -1,10 +1,9 @@
 use std::{error::Error, io::Write, path::Path, thread, time::Duration};
 
-use iceoryx2::prelude::*;
-
 use super::{
     output::{AudioOutput, OutputError},
     protocol::{Command, MAX_FRAME_BYTES, Request, Response},
+    runtime::create_node,
     state::PlaybackStatus,
 };
 
@@ -166,7 +165,7 @@ impl<S: AudioSink> PlaybackController<S> {
 
 /// Runs the long-lived Playback process. The Model is the intended client.
 pub fn run_service(service_name: &str) -> PlaybackResult<()> {
-    let node = NodeBuilder::new().create::<ipc::Service>()?;
+    let node = create_node()?;
     let name = service_name.try_into()?;
     let service = node
         .service_builder(&name)
