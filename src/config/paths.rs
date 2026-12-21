@@ -128,6 +128,11 @@ impl AppPaths {
         self.config_dir.join("wezterm-osno2.lua")
     }
 
+    /// File identifying (and, on Unix, locking) the single active session.
+    pub fn session_lock_file(&self) -> PathBuf {
+        self.config_dir.join("session.lock")
+    }
+
     pub fn app_config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
     }

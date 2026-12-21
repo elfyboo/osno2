@@ -1780,6 +1780,7 @@ dependencies = [
  "crossterm",
  "directories",
  "iceoryx2",
+ "libc",
  "notify",
  "opaline",
  "ratatui",

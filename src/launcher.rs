@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::platform::SupervisedProcessGroup;
+use crate::platform::{SessionLock, SupervisedProcessGroup};
 
 use osno2::alpha::{
     ipc::{next_request_id, request_command, request_status},
@@ -31,12 +31,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let current_exe = env::current_exe()?;
     let process_group = SupervisedProcessGroup::new()?;
     let paths = osno2::config::paths::AppPaths::resolve()?;
+    paths.ensure_directories_exist()?;
+    // Single-session policy: exactly one session per config tree. The
+    // lock is taken before anything else session-shaped happens — in
+    // particular before clearing the IPC runtime directory below — so a
+    // second launch fails fast instead of wiping a live session's
+    // runtime files or spawning competing Model/Playback processes.
+    let _session_lock = SessionLock::try_acquire(&paths.session_lock_file())?;
     // Start each session with a clean IPC runtime directory. A previous
     // session that ended without cleanup (crash, kill) leaves stale
     // iceoryx2 node/service files behind; removing them here, before any
     // osno2 process exists, avoids dead-node cleanup races entirely.
-    // NOTE: this assumes the single-session policy — starting a second
-    // launcher while a session is live is not supported yet.
     match std::fs::remove_dir_all(paths.ipc_runtime_dir()) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
