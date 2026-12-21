@@ -1004,6 +1004,7 @@ dependencies = [
  "iceoryx2-log-types",
  "iceoryx2-pal-concurrency-sync",
  "iceoryx2-pal-posix",
+ "log",
 ]
 
 [[package]]

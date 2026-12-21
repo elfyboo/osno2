@@ -1,16 +1,17 @@
 use std::{
-    fs,
     io::{BufRead, BufReader},
-    path::PathBuf,
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{Mutex, mpsc},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use osno2::alpha::{
-    ipc::request_command,
-    protocol::{Command as AlphaCommand, Request, Response},
+use osno2::{
+    alpha::{
+        ipc::request_command,
+        protocol::{Command as AlphaCommand, Request, Response},
+    },
+    testing::TempDirectory,
 };
 
 static IPC_RUNTIME_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -48,25 +49,6 @@ fn unique_service_name() -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("osno2/test/{}/{}", std::process::id(), nonce)
-}
-
-struct TempDirectory(PathBuf);
-
-impl TempDirectory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "osno2-alpha-ipc-{}",
-            unique_service_name().replace('/', "-")
-        ));
-        fs::create_dir_all(&path).expect("create temporary IPC database directory");
-        Self(path)
-    }
-}
-
-impl Drop for TempDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 #[test]
@@ -196,7 +178,7 @@ fn model_and_playback_processes_honor_ui_and_shell_lifecycle_events() {
             .arg("--alpha-playback-service")
             .arg(&playback_name)
             .arg("--alpha-database")
-            .arg(temp_dir.0.join("session.redb"))
+            .arg(temp_dir.path().join("session.redb"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

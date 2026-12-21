@@ -52,7 +52,8 @@ osno2 status
 ```
 
 Playback supports local audio files only in this alpha; video and network
-libraries are not supported.
+libraries are not supported. Run `osno2 --help` for usage and
+`osno2 --version` for the version.
 
 ## Development
 
@@ -63,5 +64,12 @@ cargo test --all-targets
 
 `cargo run` launches the development build. The development executable is not
 added to the shell's `PATH`; use the installer when you want to invoke `osno2`
-from the shell pane as a normal command. Development config and runtime files
-are kept in the repository's `dev_env` directory.
+from the shell pane as a normal command. Debug and release builds resolve the
+same platform config directories; to sandbox a dev run inside the repository's
+`dev_env` directory instead, set the overrides explicitly:
+
+```powershell
+$env:OSNO2_CONFIG_DIR = "$PWD\dev_env\config"
+$env:OSNO2_IPC_RUNTIME_DIR = "$PWD\dev_env\ipc"
+cargo run
+```

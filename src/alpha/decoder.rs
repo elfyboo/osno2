@@ -1,3 +1,10 @@
+//! Incremental local-file decoding via Symphonia.
+//!
+//! Opens one file, selects its default audio track, and yields decoded
+//! interleaved-PCM chunks one packet at a time — the full file is never
+//! held in memory. This is the untrusted-input boundary: malformed media
+//! must produce `DecodeError`, never a panic.
+
 use std::{fs::File, path::Path};
 
 use symphonia::core::{
@@ -133,44 +140,10 @@ impl AudioDecoder {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        path::{Path, PathBuf},
-        sync::atomic::{AtomicU64, Ordering},
-    };
+    use std::fs;
 
     use super::{AudioDecoder, DecodeError};
-
-    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-    struct TempPath(PathBuf);
-
-    impl TempPath {
-        fn new(extension: &str) -> Self {
-            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "osno2-alpha-decoder-{}-{id}.{extension}",
-                std::process::id()
-            ));
-            Self(path)
-        }
-
-        fn write(extension: &str, bytes: &[u8]) -> Self {
-            let temp = Self::new(extension);
-            fs::write(&temp.0, bytes).expect("write temporary media fixture");
-            temp
-        }
-
-        fn as_path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempPath {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
+    use crate::testing::TempDirectory;
 
     fn pcm_wav(samples: &[i16], channels: u16, sample_rate: u32) -> Vec<u8> {
         assert!(channels > 0);
@@ -206,8 +179,11 @@ mod tests {
     #[test]
     fn streams_generated_stereo_pcm_wav_as_interleaved_f32() {
         let source_samples = [i16::MIN, i16::MAX, 0, 16_384, -16_384, 8_192];
-        let fixture = TempPath::write("wav", &pcm_wav(&source_samples, 2, 44_100));
-        let mut decoder = AudioDecoder::open(fixture.as_path()).expect("open PCM WAV");
+        let temp_directory = TempDirectory::new();
+        let fixture_path = temp_directory.path().join("fixture.wav");
+        fs::write(&fixture_path, pcm_wav(&source_samples, 2, 44_100))
+            .expect("write temporary media fixture");
+        let mut decoder = AudioDecoder::open(&fixture_path).expect("open PCM WAV");
 
         let mut decoded_samples = Vec::new();
         let mut chunk_count = 0;
@@ -231,18 +207,21 @@ mod tests {
 
     #[test]
     fn missing_input_returns_an_io_error() {
-        let missing = TempPath::new("wav");
-        assert!(!missing.as_path().exists());
+        let temp_directory = TempDirectory::new();
+        let missing_path = temp_directory.path().join("missing.wav");
+        assert!(!missing_path.exists());
 
         assert!(matches!(
-            AudioDecoder::open(missing.as_path()),
+            AudioDecoder::open(&missing_path),
             Err(DecodeError::Io(_))
         ));
     }
 
     #[test]
     fn invalid_input_returns_a_decode_error() {
-        let invalid = TempPath::write("wav", b"not a valid media file");
-        assert!(AudioDecoder::open(invalid.as_path()).is_err());
+        let temp_directory = TempDirectory::new();
+        let invalid_path = temp_directory.path().join("invalid.wav");
+        fs::write(&invalid_path, b"not a valid media file").expect("write temporary media fixture");
+        assert!(AudioDecoder::open(&invalid_path).is_err());
     }
 }

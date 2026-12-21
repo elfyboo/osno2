@@ -1,49 +1,55 @@
-use std::{
-    error::Error,
-    io,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+//! Shell-facing CLI controller: one invocation, one Model request.
+//!
+//! The `MusicCommand` enum is the parsed form of
+//! `osno2 play <path> | pause | resume | stop | status`; clap owns all
+//! usage validation. `run` sends the single correlated request to the
+//! Model service, prints the result, and exits. It never opens the
+//! database or touches the audio device directly.
+
+use std::{error::Error, io, time::Duration};
+
+use clap::Subcommand;
 
 use super::{
-    ipc::request_command,
+    ipc::{next_request_id, request_command},
     model::MODEL_SERVICE_NAME,
     protocol::{Command, Request},
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub fn dispatch(args: &[String]) -> Result<(), Box<dyn Error>> {
-    let Some((verb, parameters)) = args.split_first() else {
-        return Err(invalid_usage("expected a music command"));
+/// Music commands accepted from the user's shell.
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum MusicCommand {
+    /// Play a local audio file, e.g. `osno2 play "D:\Audio\track.flac"`.
+    Play {
+        /// Path to the local audio file to play.
+        path: String,
+    },
+    /// Pause the current track.
+    Pause,
+    /// Resume the paused track.
+    Resume,
+    /// Stop playback.
+    Stop,
+    /// Print the current playback/session status.
+    Status,
+}
+
+/// Sends a parsed music command to the Model service and prints the result.
+pub fn run(music_command: MusicCommand) -> Result<(), Box<dyn Error>> {
+    let command = match music_command {
+        MusicCommand::Play { path } => Command::Play { path },
+        MusicCommand::Pause => Command::Pause,
+        MusicCommand::Resume => Command::Resume,
+        MusicCommand::Stop => Command::Stop,
+        MusicCommand::Status => Command::Status,
     };
 
-    let command = match verb.as_str() {
-        "play" if parameters.len() == 1 => Command::Play {
-            path: parameters[0].clone(),
-        },
-        "play" => return Err(invalid_usage("usage: osno2 play <local-file-path>")),
-        "pause" if parameters.is_empty() => Command::Pause,
-        "resume" if parameters.is_empty() => Command::Resume,
-        "stop" if parameters.is_empty() => Command::Stop,
-        "status" if parameters.is_empty() => Command::Status,
-        "pause" | "resume" | "stop" | "status" => {
-            return Err(invalid_usage(&format!("usage: osno2 {verb}")));
-        }
-        _ => {
-            return Err(invalid_usage(
-                "commands: play <path>, pause, resume, stop, status",
-            ));
-        }
-    };
-
-    let request_id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
     let response = request_command(
         MODEL_SERVICE_NAME,
         Request {
-            request_id,
+            request_id: next_request_id(),
             command,
         },
         REQUEST_TIMEOUT,
@@ -56,11 +62,4 @@ pub fn dispatch(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
         Err(message) => Err(Box::new(io::Error::other(message))),
     }
-}
-
-fn invalid_usage(message: &str) -> Box<dyn Error> {
-    Box::new(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        message.to_owned(),
-    ))
 }

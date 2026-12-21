@@ -1,3 +1,10 @@
+//! Passive status pane (top pane of the dedicated WezTerm window).
+//!
+//! Renders the Model's current snapshot and heartbeats on a poll loop;
+//! the heartbeat doubles as the snapshot request and renews the Model's
+//! UI lease. It accepts no input and owns no state — if it dies, the
+//! Model stops playback while the shell and CLI remain usable.
+
 use std::{error::Error, io, thread, time::Duration};
 
 use ratatui::{

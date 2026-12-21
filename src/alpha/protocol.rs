@@ -1,3 +1,10 @@
+//! Wire protocol for alpha IPC: bounded, versioned byte frames.
+//!
+//! Frame layout: magic, version, tag, request ID (u64 LE), payload
+//! length (u32 LE), payload. Decoding is fail-closed — oversized,
+//! truncated, wrong-version, or unknown-tag frames are explicit errors,
+//! never silently truncated or partially applied.
+
 use thiserror::Error;
 
 const MAGIC: [u8; 4] = *b"OSN2";

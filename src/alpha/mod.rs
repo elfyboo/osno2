@@ -1,3 +1,12 @@
+//! The alpha playback pipeline: one executable, several processes.
+//!
+//! `model` is the single state/persistence authority; `playback` owns
+//! decoding (`decoder`) and the audio device (`output`); `ipc` + `protocol`
+//! carry bounded, versioned frames between processes over iceoryx2;
+//! `cli` is the shell-facing command client and `ui` the passive status
+//! pane. Processes fail closed: a lost UI lease or an exited shell stops
+//! playback, and reported state only ever comes from the Playback process.
+
 pub mod cli;
 pub mod decoder;
 pub mod ipc;

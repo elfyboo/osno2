@@ -1,3 +1,10 @@
+//! CPAL audio output fed by a decoder worker thread.
+//!
+//! Decoding, channel mapping, and resampling happen on a named worker
+//! thread pushing into a bounded lock-free ring; the CPAL callback only
+//! pops prepared samples (or emits silence while paused/stopped). The
+//! callback never decodes, allocates, or performs I/O.
+
 use std::{
     path::Path,
     sync::{

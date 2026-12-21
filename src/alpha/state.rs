@@ -1,3 +1,10 @@
+//! In-memory session state and its transition rules.
+//!
+//! Intent ("the user asked to play") is tracked separately from reported
+//! status ("Playback says it is playing") so a failed request can never
+//! manufacture a Playing state. Only the explicit protocol representation
+//! of this state crosses process boundaries.
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackStatus {
     #[default]

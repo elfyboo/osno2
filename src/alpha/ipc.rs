@@ -1,6 +1,17 @@
+//! iceoryx2 request/response transport for the alpha services.
+//!
+//! Carries `protocol` frames as bounded byte slices between the CLI, UI,
+//! Model, and Playback processes. Every request is sent with a timeout
+//! and its response ID is matched to the request ID; a missing or
+//! mismatched service is an explicit error, never a hang.
+
 use std::{
     error::Error,
     io::{self, Write},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -167,11 +178,26 @@ pub fn request_status(
     })
 }
 
+/// Per-process request-ID seed, mixed once from the pid and the current
+/// time so IDs are not predictable sequential integers across processes.
+static REQUEST_ID_SEED: OnceLock<u64> = OnceLock::new();
+static REQUEST_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the next request ID for this process.
+///
+/// IDs only need to correlate one request/response pair and be unique
+/// among concurrent clients of a service, so a wrapping counter seeded
+/// per process is sufficient — no clock reads, no truncation casts, and
+/// uniqueness holds even if the system clock steps backwards.
 pub fn next_request_id() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
+    let seed = *REQUEST_ID_SEED.get_or_init(|| {
+        let time_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        (u64::from(std::process::id()) << 32) ^ time_nanos.rotate_left(17)
+    });
+    seed.wrapping_add(REQUEST_ID_COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
 pub fn print_status(service_name: &str) -> IpcResult<()> {

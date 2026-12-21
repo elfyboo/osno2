@@ -2,6 +2,8 @@
 
 **Status:** Proposed alpha architecture, based on the product and architecture decisions in the project brief and planning discussion. PlantUML diagrams below are the first architecture model, not implementation contracts for IPC payloads or WezTerm lifecycle hooks.
 
+> **Implementation divergence note:** the shipped alpha differs from this brief in two places, recorded here so the brief stays honest. (1) There is no publish/subscribe: every flow is iceoryx2 request/response, with the status UI polling the Model on a heartbeat interval that doubles as its liveness lease and snapshot fetch. (2) The WezTerm window is created from the Lua `gui-startup` event (launched via `wezterm start`), not `mux-startup`; shell-pane loss is detected by polling `mux.get_pane` from `update-status` in `assets/wezterm.lua`. Sections 4 and 9 below describe the implemented behavior.
+
 ## 1. Architectural intent
 
 osno2 is a local-first music system hosted in a dedicated WezTerm window. WezTerm owns the terminal, shell, panes, and terminal rendering. osno2 owns the music view, library model, playback, and music commands. The product must not parse or emulate a shell's terminal stream.
@@ -36,7 +38,7 @@ The desired fault boundaries are explicit: a music or UI failure must not take d
 
 ## 3. Component model
 
-The **Model service** is an application service, not a separate redb server. It owns the embedded redb handle, sidecar files, library indexing and mutations, playlist operations, command validation, and the authoritative application state. The **CLI controller** sends intents to it; the UI reads a snapshot and subscribes to updates. The **Playback process** owns the decoder and output device, and reports its actual playback state back to the Model service.
+The **Model service** is an application service, not a separate redb server. It owns the embedded redb handle, sidecar files, library indexing and mutations, playlist operations, command validation, and the authoritative application state. The **CLI controller** sends intents to it; the UI polls a snapshot (its heartbeat request is also the lease renewal). The **Playback process** owns the decoder and output device, and reports its actual playback state back to the Model service.
 
 ```plantuml
 @startuml osno2-components
@@ -75,7 +77,7 @@ WezTerm --> UI : launch top pane
 WezTerm --> Shell : launch native shell pane\nfocus shell
 
 CLI --> Model : command request / response\niceoryx2
-UI --> Model : request snapshot + subscribe\niceoryx2
+UI --> Model : heartbeat poll (snapshot + lease)\niceoryx2
 UI --> Model : periodic liveness lease\niceoryx2
 Model --> UI : state and library updates\niceoryx2
 Model --> Playback : playback control / stop on UI lease loss\niceoryx2
@@ -135,7 +137,7 @@ The supervisor does not implement or render a shell. WezTerm remains responsible
 #### Status UI process
 
 - Renders the album art, track information, playback state, and small visualizer in the top pane.
-- Requests an initial snapshot and then subscribes to updates.
+- Polls the Model for a snapshot on a fixed interval (750 ms); each poll response is a self-consistent snapshot and the poll itself renews the UI liveness lease.
 - Does not accept normal shell input and does not own playback or library state.
 - Can crash or restart without stopping the shell or Model service. If its liveness lease expires, the Model tells Playback to stop audio; the Playback process remains available for shell-issued commands until session shutdown. On reconnect, the UI requests a fresh snapshot before resuming updates.
 - Displays a terminal/session-aborted state if the shell exits while the WezTerm window remains open.
@@ -155,14 +157,14 @@ iceoryx2 is the IPC transport, not the durable data store and not a process supe
 | --- | --- | --- |
 | CLI to Model commands | Request/response | Each shell command needs an explicit result or error |
 | UI to Model initial snapshot | Request/response | UI needs a consistent starting state |
-| Model to UI ongoing status/library changes | Publish/subscribe or events | UI is a read-only observer of changing state |
-| Model to Playback controls | Request/response or command/event channel | Playback requests should be ordered and failures observable |
-| Playback to Model telemetry | Publish/subscribe or events | Position and state updates flow back to the authority |
+| Model to UI ongoing status/library changes | Request/response polling (implemented) | UI is a read-only observer; each heartbeat poll returns the current snapshot and renews the UI lease, so no subscription state can drift |
+| Model to Playback controls | Request/response | Playback requests should be ordered and failures observable |
+| Playback to Model telemetry | Request/response status replies (implemented) | Actual playback state is reported back on every control/status response; there is no separate telemetry channel yet |
 | Session lifecycle | Explicit stop/aborted messages | Shutdown and shell-abort conditions must not depend on UI health |
 
 iceoryx2 services are decentralized; the diagram does not imply a central IPC broker. Keep payloads compact and define them as explicit protocol messages: operation enums, stable track IDs, numeric state, correlation/request IDs, protocol version, and bounded or dynamic byte payloads for user-supplied text and paths. Do not send `String`, `Vec`, `PathBuf`, `LibraryTrack`, or other ordinary Rust heap-owning objects directly as shared-memory payloads.
 
-For UI reconnects, avoid a snapshot/subscription race. Either subscribe before requesting the snapshot and reconcile by sequence/version, or provide a snapshot response with a version that lets the UI detect missed updates. Full track records should remain owned by the Model service and be fetched through its API; IPC should send IDs and only the fields needed for the current view.
+Because the implemented UI transport is polling rather than subscription, there is no snapshot/subscription race to reconcile: every heartbeat response is a complete snapshot, and a reconnecting UI simply resumes polling. If publish/subscribe is ever introduced, it must subscribe before requesting the snapshot and reconcile by sequence/version. Full track records should remain owned by the Model service and be fetched through its API; IPC should send IDs and only the fields needed for the current view.
 
 ### Persistence rules
 
@@ -213,7 +215,7 @@ Lua --> UI : launches status pane
 Lua --> Shell : launches native shell pane
 Shell --> CLI : normal command invocation
 CLI --> Model : iceoryx2 request/response
-UI --> Model : snapshot + status subscription
+UI --> Model : heartbeat poll (snapshot + lease)
 Model --> Playback : playback control
 Playback --> Model : playback status
 Library --> Redb : sole writer
@@ -261,7 +263,7 @@ Model -> Playback : LoadTrack(track ID, resolved path)
 Playback --> Model : accepted / unavailable
 Playback -> Model : playback state and position updates
 Model -> Redb : persist state where required
-Model -> UI : publish current track/status update
+UI -> Model : heartbeat poll for current track/status (Model replies with snapshot)
 Model --> CLI : command result or actionable error
 CLI --> Shell : stdout/stderr
 
@@ -353,13 +355,13 @@ Errors from shell-invoked commands are returned to that shell's stderr. Backgrou
 
 ## 9. WezTerm integration and user configuration
 
-WezTerm is implemented in Rust, but the documented integration surface for pane layout is its Lua configuration/mux API and command-line interface—not an external, stable Rust API for manipulating WezTerm internals. Use WezTerm's supported startup/mux mechanisms to create the dedicated window and split panes. Keep the generated osno2 config in osno2's own configuration directory and never overwrite the user's existing WezTerm configuration.
+WezTerm is implemented in Rust, but the documented integration surface for pane layout is its Lua configuration/mux API and command-line interface—not an external, stable Rust API for manipulating WezTerm internals. The implemented integration launches `wezterm start --config-file <osno2-owned config> -- <exe> --alpha-ui`; the Lua `gui-startup` handler creates the window, splits the status pane above the native shell pane, and focuses the shell. Shell-pane loss is detected by the `update-status` handler polling `mux.get_pane` for the recorded shell pane ID and notifying the Model when it disappears. Keep the generated osno2 config in osno2's own configuration directory and never overwrite the user's existing WezTerm configuration.
 
 Configuration should apply only the osno2 layout and required window behavior. Preserve the user's settings where this can be done through a supported, understandable mechanism; do not attempt fragile arbitrary Lua config merging. If preservation cannot be achieved cleanly, document that the dedicated osno2 window uses an app-scoped configuration and leave the user's normal WezTerm configuration untouched.
 
 ## 10. Open implementation risks and validation gates
 
-1. **WezTerm lifecycle integration:** prove shell-pane exit detection and full-window shutdown with the Lua/mux API. No undocumented pane-exit callback is assumed.
+1. **WezTerm lifecycle integration:** prove shell-pane exit detection and full-window shutdown with the Lua/mux API. No undocumented pane-exit callback is assumed. (Implemented as `gui-startup` pane creation plus `update-status` `mux.get_pane` polling in `assets/wezterm.lua`; the manual GUI smoke test against a real WezTerm window is still outstanding.)
 2. **Process containment:** verify on Windows that the supervisor can stop Model/Playback after WezTerm closes, including forced termination. Add an equivalent process-group strategy before claiming Unix support.
 3. **iceoryx2 payloads:** define and test bounded/dynamic payload handling for queries and paths. Ordinary `String`, `Vec`, `PathBuf`, and serde domain structs cannot be sent as zero-copy payloads directly.
 4. **Service readiness and restart:** specify how CLI commands behave during startup, shutdown, and Model/Playback failure; define request timeouts and idempotency for stop/shutdown.
@@ -373,7 +375,7 @@ Configuration should apply only the osno2 layout and required window behavior. P
 
 - [WezTerm mux Lua API](https://wezterm.org/config/lua/wezterm.mux/index.html)
 - [WezTerm pane split API](https://wezterm.org/config/lua/pane/split.html)
-- [WezTerm mux startup event](https://wezterm.org/config/lua/mux-events/mux-startup.html)
+- [WezTerm gui-startup event](https://wezterm.org/config/lua/gui-events/gui-startup.html)
 - [WezTerm exit behavior](https://wezterm.org/config/lua/config/exit_behavior.html)
 - [iceoryx2 Rust API](https://docs.rs/iceoryx2/latest/iceoryx2/)
 - [iceoryx2 dynamic request/response example](https://github.com/eclipse-iceoryx/iceoryx2/tree/main/examples/rust/request_response_dynamic_data)

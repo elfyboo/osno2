@@ -1,14 +1,22 @@
+//! Model service: the single authority for session state and persistence.
+//!
+//! Validates commands, owns the redb session store, routes playback
+//! intents to the Playback service, and reconciles them with the status
+//! Playback actually reports. Also owns the UI liveness lease and the
+//! shell-abort transition, both of which stop playback. Restored tracks
+//! always load paused — startup never resumes output on its own.
+
 use std::{
     error::Error,
     io::Write,
     path::Path,
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use super::{
     decoder::AudioDecoder,
-    ipc::request_command,
+    ipc::{next_request_id, request_command},
     protocol::{Command, MAX_FRAME_BYTES, Request, Response},
     runtime::create_node,
     state::{PlaybackStatus, SessionState},
@@ -319,13 +327,6 @@ fn validate_playback_response(request_id: u64, response: Response) -> Result<Str
     response.result
 }
 
-fn next_request_id() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
-}
-
 fn parse_status(message: &str) -> Option<PlaybackStatus> {
     let value = message.strip_prefix("state=")?.split(';').next()?;
     match value {
@@ -391,39 +392,15 @@ pub fn run_service(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        path::PathBuf,
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
     use super::{ModelController, PlaybackClient};
-    use crate::alpha::{
-        protocol::{Command, Request, Response},
-        state::{PlaybackIntent, PlaybackStatus},
-        store::SessionStore,
+    use crate::{
+        alpha::{
+            protocol::{Command, Request, Response},
+            state::{PlaybackIntent, PlaybackStatus},
+            store::SessionStore,
+        },
+        testing::TempDirectory,
     };
-
-    struct TempDirectory(PathBuf);
-
-    impl TempDirectory {
-        fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("osno2-alpha-model-{}-{nonce}", std::process::id()));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[derive(Default)]
     struct FakePlayback {
@@ -484,7 +461,7 @@ mod tests {
     }
 
     fn controller(temp_dir: &TempDirectory) -> ModelController<FakePlayback> {
-        let store = SessionStore::open(&temp_dir.0.join("session.redb")).unwrap();
+        let store = SessionStore::open(&temp_dir.path().join("session.redb")).unwrap();
         ModelController::new(store, FakePlayback::default()).unwrap()
     }
 
@@ -492,7 +469,7 @@ mod tests {
     fn persisted_track_is_loaded_by_playback_paused_on_model_startup() {
         let temp_dir = TempDirectory::new();
         let path = r"C:\Music\Björk\last.flac";
-        let store = SessionStore::open(&temp_dir.0.join("session.redb")).unwrap();
+        let store = SessionStore::open(&temp_dir.path().join("session.redb")).unwrap();
         store.save_last_track(path).unwrap();
 
         let playback = FakePlayback::default();
@@ -511,7 +488,7 @@ mod tests {
     #[test]
     fn startup_grace_allows_wezterm_to_launch_before_ui_lease_is_required() {
         let temp_dir = TempDirectory::new();
-        let store = SessionStore::open(&temp_dir.0.join("session.redb")).unwrap();
+        let store = SessionStore::open(&temp_dir.path().join("session.redb")).unwrap();
         let playback = FakePlayback {
             status: PlaybackStatus::Playing,
             ..FakePlayback::default()
@@ -541,7 +518,7 @@ mod tests {
     #[test]
     fn ui_lease_expiry_stops_playback_and_reconnection_does_not_resume_it() {
         let temp_dir = TempDirectory::new();
-        let store = SessionStore::open(&temp_dir.0.join("session.redb")).unwrap();
+        let store = SessionStore::open(&temp_dir.path().join("session.redb")).unwrap();
         let playback = FakePlayback {
             status: PlaybackStatus::Playing,
             stop_failures_remaining: 1,
@@ -585,7 +562,7 @@ mod tests {
     #[test]
     fn shell_abort_stops_playback_but_keeps_model_available_for_status() {
         let temp_dir = TempDirectory::new();
-        let store = SessionStore::open(&temp_dir.0.join("session.redb")).unwrap();
+        let store = SessionStore::open(&temp_dir.path().join("session.redb")).unwrap();
         let playback = FakePlayback {
             status: PlaybackStatus::Playing,
             ..FakePlayback::default()
@@ -620,7 +597,7 @@ mod tests {
             request_id: 1,
             command: Command::Play {
                 path: temp_dir
-                    .0
+                    .path()
                     .join("missing.wav")
                     .to_string_lossy()
                     .into_owned(),
@@ -635,7 +612,7 @@ mod tests {
     #[test]
     fn playback_status_is_reported_from_the_playback_client() {
         let temp_dir = TempDirectory::new();
-        let store = SessionStore::open(&temp_dir.0.join("session.redb")).unwrap();
+        let store = SessionStore::open(&temp_dir.path().join("session.redb")).unwrap();
         let playback = FakePlayback {
             status: PlaybackStatus::Paused,
             ..FakePlayback::default()

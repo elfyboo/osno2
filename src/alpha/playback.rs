@@ -1,3 +1,10 @@
+//! Playback service: owns the decoder and the audio output device.
+//!
+//! Accepts playback commands from the Model only, drives an `AudioSink`,
+//! and reports the sink's actual state back. It opens no database and
+//! writes no metadata. The sink is behind a trait so controllers are
+//! testable with a fake sink and no audio hardware.
+
 use std::{error::Error, io::Write, path::Path, thread, time::Duration};
 
 use super::{

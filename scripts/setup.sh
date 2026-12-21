@@ -37,19 +37,16 @@ echo "Platform config directory: $CONFIG_DIR"
 echo "Creating production directories..."
 mkdir -p "$CONFIG_DIR" "$LIBRARY_DIR" "$PLAYLISTS_DIR"
 
-# 3. Seed production configs without overwriting existing user data
-if [ ! -f "$CONFIG_DIR/config.toml" ]; then
-    echo "Seeding default config to $CONFIG_DIR/config.toml"
-    cp assets/default_config.toml "$CONFIG_DIR/config.toml"
+# 3. Seed the production WezTerm config without overwriting existing data.
+# The launcher also seeds/refreshes this file at runtime (it only ever
+# writes the osno2-managed copy); seeding here just makes a manual
+# `wezterm --config-file` launch work before the first osno2 run.
+# NOTE: the filename must match AppPaths::wezterm_config().
+if [ ! -f "$CONFIG_DIR/wezterm-osno2.lua" ]; then
+    echo "Seeding WezTerm config to $CONFIG_DIR/wezterm-osno2.lua"
+    cp assets/wezterm.lua "$CONFIG_DIR/wezterm-osno2.lua"
 else
-    echo "Existing config detected. Skipping seed."
-fi
-
-if [ ! -f "$CONFIG_DIR/wezterm.lua" ]; then
-    echo "Seeding WezTerm config to $CONFIG_DIR/wezterm.lua"
-    cp assets/wezterm.lua "$CONFIG_DIR/wezterm.lua"
-else
-    echo "Existing WezTerm config detected. Skipping seed."
+    echo "Existing osno2 WezTerm config detected. Skipping seed."
 fi
 
 # 4. Scaffold dev_env sandbox (mirrors debug AppPaths layout)
@@ -64,15 +61,13 @@ else
     echo "dev_env already exists. Skipping."
 fi
 
-# Seed dev wezterm config so the launcher works without a release build
-if [ ! -f "$DEV_CONFIG/wezterm.lua" ]; then
-    echo "Seeding WezTerm config to $DEV_CONFIG/wezterm.lua"
-    cp assets/wezterm.lua "$DEV_CONFIG/wezterm.lua"
-fi
-
-if [ ! -f "$DEV_CONFIG/config.toml" ]; then
-    echo "Seeding default config to $DEV_CONFIG/config.toml"
-    cp assets/default_config.toml "$DEV_CONFIG/config.toml"
+# Seed dev wezterm config so the launcher works without a release build.
+# Debug builds no longer redirect here automatically: point osno2 at the
+# sandbox explicitly with
+#   OSNO2_CONFIG_DIR="$PWD/dev_env/config" OSNO2_IPC_RUNTIME_DIR="$PWD/dev_env/ipc"
+if [ ! -f "$DEV_CONFIG/wezterm-osno2.lua" ]; then
+    echo "Seeding WezTerm config to $DEV_CONFIG/wezterm-osno2.lua"
+    cp assets/wezterm.lua "$DEV_CONFIG/wezterm-osno2.lua"
 fi
 
 echo -e "\033[32m// Environment sequence verified successfully.\033[0m"
