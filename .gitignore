@@ -1,2 +1,43 @@
+# Rust build output
+# (Cargo.lock stays tracked: this is a binary, not a library.)
 /target
-/dev_env/ipc/
+**/*.rs.bk
+
+# osno2 debug-build runtime sandbox (see AppPaths::resolve in
+# src/config/paths.rs). Everything here is generated at runtime:
+# the seeded WezTerm config, the redb library/session index,
+# playlists, and the iceoryx2 IPC runtime directory.
+/dev_env/
+
+# Generated source dumps (see commands.txt)
+/source_code.txt
+
+# Local audio dropped in the working tree during development.
+# Test fixtures are generated at runtime, so nothing here needs tracking.
+/*.wav
+/*.mp3
+/*.flac
+/*.ogg
+/*.opus
+/*.m4a
+/*.aac
+/*.aiff
+
+# Logs and local databases
+*.log
+
+# Secrets / local environment (e.g. future network-source credentials)
+.env
+.env.local
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS noise
+.DS_Store
+Thumbs.db
+Desktop.ini

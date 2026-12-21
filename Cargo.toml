@@ -9,46 +9,29 @@ crossterm = { version = "0.29.0", features = ["event-stream"] }
 ratatui = { version = "0.30.1", features = ["crossterm", "macros", "all-widgets"] }
 
 # Async Infrastructure & Channel Communication
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "fs", "time", "sync"] }
-crossbeam-channel = "0.5.15"
 iceoryx2 = "=0.10.1"
 
 # Audio Core & Decoding
 cpal = "0.17.3"
-rustfft = "6.4.1"
 symphonia = { version = "0.6.0", features = ["all"] }
 
 # Command Pipeline & Structured Data
 clap = { version = "4.6.1", features = ["derive", "string"] }
 serde = { version = "1.0.228", features = ["derive"] }
-toml = "1.1.2"
+serde_json = "1.0.150"
 directories = "6.0.0"
 
 # WezTerm process spawning & PATH resolution
 which = "8.0.2"
-opaline = "0.4.1"
 redb = "4.1.0"
-jwalk = "0.8.1"
-dunce = "1.0.5"
-notify = "8.2.0"
-mime_guess = "2.0.5"
-tui-term = "0.3.4"
-sha2 = "0.11.0"
 ringbuf = "0.5.0"
-parking_lot = "0.12.5"
-ansi-control-codes = "1.0.1"
-portable-pty = "0.9.0"
-vt100 = "0.16.2"
-symphonia-core = "0.6.0"
-tui-slider = "0.3.2"
-futures-core = "0.3.32"
-futures-util = "0.3.32"
 thiserror = "2.0.18"
-serde_json = "1.0.150"
 windows = { version = "0.62.2", features = ["Win32_System_Diagnostics", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects"] }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2.186"
+# Reserved for planned features; intentionally unused until those land.
+opaline = "0.4.1" # theming
+rustfft = "6.4.1" # visualizer spectrum analysis
+notify = "8.2.0" # Model filesystem watcher (library stays current when files change)
 
 [profile.release]
 opt-level = 3
