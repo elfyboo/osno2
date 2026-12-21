@@ -1,0 +1,107 @@
+{
+  // osno2 topology manifest — machine-readable companion to roadmap.md.
+  // Describes the CURRENT implementation (post legacy-quarantine).
+  // Future-phase components (network sources) are marked "planned".
+  "project": "osno2",
+  "version": "0.1.0",
+  "entryPoint": "src/main.rs",
+  "processes": [
+    {
+      "name": "launcher",
+      "role": "session supervisor",
+      "source": "src/launcher.rs + src/platform/",
+      "invocation": "osno2 (no arguments)",
+      "responsibilities": [
+        "resolve AppPaths, create session directories",
+        "hold the single-session lock for the whole session",
+        "clear stale IPC runtime dir, seed managed WezTerm config",
+        "spawn + supervise Model, Playback, WezTerm (Job Object on Windows)",
+        "graceful-stop services when the WezTerm window exits"
+      ]
+    },
+    {
+      "name": "model-service",
+      "role": "state + persistence authority",
+      "source": "src/alpha/model.rs",
+      "invocation": "osno2 --alpha-model (hidden)",
+      "owns": ["session state (src/alpha/state.rs)", "redb session store (src/alpha/store.rs)"],
+      "responsibilities": [
+        "validate commands, reconcile reported Playback status",
+        "UI liveness lease (3s) + shell-abort policy -> stop playback",
+        "restore last track paused on startup (never auto-plays)"
+      ]
+    },
+    {
+      "name": "playback-service",
+      "role": "decoder + audio output owner",
+      "source": "src/alpha/playback.rs",
+      "invocation": "osno2 --alpha-playback (hidden)",
+      "owns": ["Symphonia decoder worker (src/alpha/decoder.rs)", "CPAL stream + SPSC ring (src/alpha/output.rs)"],
+      "responsibilities": ["accept Model commands", "report ACTUAL playback state back to Model"]
+    },
+    {
+      "name": "status-ui",
+      "role": "passive top-pane renderer",
+      "source": "src/alpha/ui.rs",
+      "invocation": "osno2 --alpha-ui (hidden, spawned by WezTerm Lua)",
+      "responsibilities": ["poll Model snapshot every 750ms (heartbeat = lease renewal)", "render status pane; take no input"]
+    },
+    {
+      "name": "cli-controller",
+      "role": "short-lived shell command client",
+      "source": "src/alpha/cli.rs",
+      "invocation": "osno2 play|pause|resume|stop|status",
+      "responsibilities": ["send one correlated request to Model, print result, exit"]
+    }
+  ],
+  "ipc": {
+    "transport": "iceoryx2 0.10.1 request/response, byte-slice payloads",
+    "protocol": "src/alpha/protocol.rs (v1: bounded 32KiB versioned frames, fail-closed)",
+    "services": {
+      "osno2/model": "CLI + UI -> Model",
+      "osno2/playback": "Model -> Playback"
+    },
+    "runtimeDir": "%LOCALAPPDATA%/osno2/data/ipc (platform data dir; override OSNO2_IPC_RUNTIME_DIR)",
+    "planned": "session-token authentication + typed sources + structured status (protocol v2, roadmap Phase 2/3)"
+  },
+  "externalSystems": [
+    { "name": "wezterm", "relationship": "hosts the session: dedicated window, status pane (top) + native shell pane (bottom); launched via `wezterm start --config-file <managed>`; Lua gui-startup splits panes; update-status polls shell-pane liveness", "source": "assets/wezterm.lua" },
+    { "name": "user shell", "relationship": "runs inside the shell pane; invokes `osno2 <verb>` as a normal command", "source": null },
+    { "name": "default audio output device", "relationship": "CPAL default_output_device, opened lazily by Playback on first play", "source": "src/alpha/output.rs" },
+    { "name": "network audio sources", "relationship": "PLANNED (Phase 3): direct HTTPS URLs, Icecast/Shoutcast streams, OpenSubsonic servers; played locally, credentials via OS keyring", "source": null }
+  ],
+  "persistence": [
+    {
+      "store": "redb index.db",
+      "path": "<config_dir>/library/index.db",
+      "writer": "model-service only",
+      "contents": ["last selected track (restored paused)"]
+    },
+    {
+      "store": "session.lock",
+      "path": "<config_dir>/session.lock",
+      "writer": "launcher (held for session lifetime)",
+      "contents": ["windows: named mutex hashed from this path; unix: flock target"]
+    },
+    {
+      "store": "wezterm-osno2.lua",
+      "path": "<config_dir>/wezterm-osno2.lua",
+      "writer": "launcher (seeded/refreshed only if osno2-managed marker present)",
+      "contents": ["app-scoped WezTerm config declaring the two-pane layout"]
+    }
+  ],
+  "platform": {
+    "module": "src/platform/ (windows.rs: Job Object + CreateProcessW + named mutex; unix.rs: spawn/wait + flock)",
+    "crate": "windows (target-gated, windows-rs)",
+    "pathResolution": "src/config/paths.rs via `directories` crate; overrides OSNO2_CONFIG_DIR / OSNO2_IPC_RUNTIME_DIR"
+  },
+  "quarantined": {
+    "path": "deprecated/legacy-worker/",
+    "note": "pre-alpha PTY/VT100 worker (32 files); excluded from build, preserved for reference; recovery tag: archive/legacy-worker"
+  },
+  "reservedDependencies": [
+    { "crate": "opaline", "reservedFor": "theming" },
+    { "crate": "rustfft", "reservedFor": "visualizer spectrum analysis" },
+    { "crate": "notify", "reservedFor": "Model filesystem watcher (library stays current)" }
+  ]
+}

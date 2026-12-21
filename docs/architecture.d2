@@ -1,0 +1,66 @@
+# osno2 architecture — companion to roadmap.md and topology.jsonc.
+# Solid = implemented today. Dashed = planned (roadmap Phase 2/3).
+
+direction: right
+
+user: "User"
+
+launcher: "Launcher\nsession supervisor\nsrc/launcher.rs" {
+  style.fill: "#dceeff"
+}
+wezterm: "Dedicated WezTerm window\nassets/wezterm.lua (gui-startup)" {
+  style.fill: "#ffe9c9"
+}
+status_ui: "Status UI pane\npassive, polls 750ms\nsrc/alpha/ui.rs" {
+  style.fill: "#e6f4e6"
+}
+shell: "Native shell pane\n(user's real shell)"
+model: "Model service\nstate + redb authority\nsrc/alpha/model.rs" {
+  style.fill: "#dceeff"
+}
+playback: "Playback service\ndecode + CPAL output\nsrc/alpha/playback.rs" {
+  style.fill: "#dceeff"
+}
+cli: "CLI controller\nosno2 play|pause|...\nsrc/alpha/cli.rs" {
+  style.fill: "#e6f4e6"
+}
+redb: "redb index.db\nlast track (Model only writer)"
+audio_device: "Default audio\noutput device"
+session_lock: "Session lock\nmutex (Win) / flock (Unix)"
+
+user -> shell: "types shell commands"
+shell -> cli: "osno2 <verb>"
+cli -> model: "iceoryx2 request/response\nprotocol v1 frames"
+launcher -> model: "spawn + supervise\n(Job Object on Windows)"
+launcher -> playback: "spawn + supervise"
+launcher -> wezterm: "wezterm start\n--config-file <managed lua>"
+launcher -> session_lock: "hold for\nwhole session"
+wezterm -> status_ui: "split top pane,\nshell focused below"
+wezterm -> shell: "spawn native shell"
+status_ui -> model: "heartbeat poll =\nsnapshot + UI lease"
+model -> playback: "playback intents\n(request/response)"
+playback -> model: "ACTUAL reported status"
+model -> redb: "read/write\n(single writer)"
+playback -> audio_device: "PCM via CPAL\nring buffer"
+wezterm -> model: "shell-pane loss (update-status polling)\n-> ShellAborted" {
+  style.stroke-dash: 3
+}
+
+# Planned (roadmap Phase 2/3)
+network: "Network sources (PLANNED)\nHTTPS URLs · Icecast · OpenSubsonic" {
+  style.stroke-dash: 3
+  style.opacity: 0.75
+}
+keyring: "OS keyring (PLANNED)\nserver credentials" {
+  style.stroke-dash: 3
+  style.opacity: 0.75
+}
+model -> network: "resolve short-lived\npre-authorized URL" {
+  style.stroke-dash: 3
+}
+network -> playback: "streamed bytes ->\nbyte buffer -> decoder" {
+  style.stroke-dash: 3
+}
+model -> keyring: "fetch credential\n(never via IPC/logs)" {
+  style.stroke-dash: 3
+}
