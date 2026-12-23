@@ -65,7 +65,7 @@ fn main() {
             .into()),
         }
     } else if cli.alpha_ui {
-        osno2::alpha::ui::run_status_panel()
+        osno2::ui::run_status_panel()
     } else if cli.alpha_shell_aborted {
         osno2::alpha::ipc::notify_shell_aborted(osno2::alpha::model::MODEL_SERVICE_NAME)
     } else if cli.alpha_model_once {

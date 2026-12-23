@@ -85,6 +85,13 @@ pub struct ModelController<P: PlaybackClient> {
     last_ui_heartbeat: Option<Instant>,
     last_stop_attempt: Option<Instant>,
     stop_pending: bool,
+    // Latest detail fields reported by the Playback service, forwarded
+    // to the UI in every status snapshot (position/duration/metadata).
+    last_playback_position_seconds: u64,
+    last_playback_duration_seconds: u64,
+    last_track_title: Option<String>,
+    last_track_artist: Option<String>,
+    last_track_album: Option<String>,
 }
 
 impl<P: PlaybackClient> ModelController<P> {
@@ -99,6 +106,11 @@ impl<P: PlaybackClient> ModelController<P> {
             last_ui_heartbeat: None,
             last_stop_attempt: None,
             stop_pending: false,
+            last_playback_position_seconds: 0,
+            last_playback_duration_seconds: 0,
+            last_track_title: None,
+            last_track_artist: None,
+            last_track_album: None,
         };
         model.restore_playback_paused();
         Ok(model)
@@ -253,6 +265,7 @@ impl<P: PlaybackClient> ModelController<P> {
     fn status(&mut self, request_id: u64) -> Result<String, String> {
         let response = self.playback.status(request_id)?;
         let message = validate_playback_response(request_id, response)?;
+        self.record_playback_details(&message);
         let actual_status = parse_status(&message)
             .ok_or_else(|| "Playback returned an invalid status response".to_owned())?;
         self.state.report_playback_status(actual_status);
@@ -294,7 +307,46 @@ impl<P: PlaybackClient> ModelController<P> {
             request_id,
             command,
         })?;
-        validate_playback_response(request_id, response)
+        let message = validate_playback_response(request_id, response)?;
+        self.record_playback_details(&message);
+        Ok(message)
+    }
+
+    /// Caches the detail fields (position/duration/metadata) from a
+    /// Playback status message for forwarding to the UI. Unknown or
+    /// malformed fields degrade to defaults, never to a failed command.
+    fn record_playback_details(&mut self, playback_message: &str) {
+        for field in playback_message.split(';') {
+            let Some((key, value)) = field.split_once('=') else {
+                continue;
+            };
+            match key {
+                "pos" => {
+                    self.last_playback_position_seconds =
+                        value.parse().unwrap_or(self.last_playback_position_seconds)
+                }
+                "dur" => {
+                    self.last_playback_duration_seconds =
+                        value.parse().unwrap_or(self.last_playback_duration_seconds)
+                }
+                "title" => {
+                    self.last_track_title = (!value.is_empty()).then(|| value.to_owned());
+                }
+                "artist" => {
+                    self.last_track_artist = (!value.is_empty()).then(|| value.to_owned());
+                }
+                "album" => {
+                    self.last_track_album = (!value.is_empty()).then(|| value.to_owned());
+                }
+                _ => {}
+            }
+        }
+        if playback_message.starts_with("state=stopped") {
+            self.last_playback_position_seconds = 0;
+            self.last_track_title = None;
+            self.last_track_artist = None;
+            self.last_track_album = None;
+        }
     }
 
     fn model_status(&self) -> String {
@@ -308,7 +360,25 @@ impl<P: PlaybackClient> ModelController<P> {
             super::state::UiLeaseStatus::Connected => "connected",
             super::state::UiLeaseStatus::Lost => "lost",
         };
-        let mut message = format!("state={state};session={session};ui={ui}");
+        // Field order is a wire contract with the UI parser:
+        // `track=` stays LAST because paths may contain ';'.
+        let mut message = format!(
+            "state={state};session={session};ui={ui};pos={position};dur={duration}",
+            position = self.last_playback_position_seconds,
+            duration = self.last_playback_duration_seconds,
+        );
+        if let Some(title) = &self.last_track_title {
+            message.push_str(";title=");
+            message.push_str(title);
+        }
+        if let Some(artist) = &self.last_track_artist {
+            message.push_str(";artist=");
+            message.push_str(artist);
+        }
+        if let Some(album) = &self.last_track_album {
+            message.push_str(";album=");
+            message.push_str(album);
+        }
         if let Some(track) = self.state.selected_track() {
             message.push_str(";track=");
             message.push_str(track);
@@ -626,7 +696,7 @@ mod tests {
 
         assert_eq!(
             response.result,
-            Ok("state=paused;session=running;ui=starting".to_owned())
+            Ok("state=paused;session=running;ui=starting;pos=0;dur=0".to_owned())
         );
         assert_eq!(model.state().playback_status(), PlaybackStatus::Paused);
     }
@@ -643,7 +713,7 @@ mod tests {
 
         assert_eq!(
             response.result,
-            Ok("state=stopped;session=aborted;ui=starting".to_owned())
+            Ok("state=stopped;session=aborted;ui=starting;pos=0;dur=0".to_owned())
         );
         assert!(!model.is_running());
         assert_eq!(model.state().playback_intent(), PlaybackIntent::Stop);

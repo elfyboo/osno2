@@ -12,7 +12,7 @@ use symphonia::core::{
     errors::Error as SymphoniaError,
     formats::{FormatOptions, FormatReader, TrackType, probe::Hint},
     io::MediaSourceStream,
-    meta::MetadataOptions,
+    meta::{MetadataOptions, StandardTag},
 };
 use thiserror::Error;
 
@@ -41,12 +41,26 @@ pub enum DecodeError {
     InvalidAudioSpec { sample_rate: u32, channels: usize },
 }
 
+/// Display metadata probed from the media container, if present.
+///
+/// Every field is optional: most files carry some tags, many carry
+/// none, and the UI falls back to the file name. Duration is derived
+/// from the probed frame count and sample rate when both are known.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackMetadata {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub duration_seconds: Option<u64>,
+}
+
 /// Incrementally decodes one audio track from a media file.
 pub struct AudioDecoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn symphonia::core::codecs::audio::AudioDecoder>,
     track_id: u32,
     finished: bool,
+    metadata: TrackMetadata,
 }
 
 impl AudioDecoder {
@@ -60,7 +74,7 @@ impl AudioDecoder {
             hint.with_extension(extension);
         }
 
-        let format = symphonia::default::get_probe().probe(
+        let mut format = symphonia::default::get_probe().probe(
             &hint,
             stream,
             FormatOptions::default(),
@@ -79,15 +93,42 @@ impl AudioDecoder {
             CodecParameters::Audio(parameters) => parameters,
             _ => return Err(DecodeError::NotAudioCodecParameters),
         };
+        // Copy the values needed for duration out of the track borrow so
+        // the format can be borrowed mutably for metadata below.
+        let track_frame_count = track.num_frames;
+        let track_sample_rate = audio_parameters.sample_rate;
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(audio_parameters, &AudioDecoderOptions::default())?;
+
+        let mut metadata = TrackMetadata::default();
+        if let Some(current_metadata) = format.metadata().current() {
+            for tag in &current_metadata.media.tags {
+                match &tag.std {
+                    Some(StandardTag::TrackTitle(title)) => metadata.title = nonempty(title),
+                    Some(StandardTag::Artist(artist)) => metadata.artist = nonempty(artist),
+                    Some(StandardTag::Album(album)) => metadata.album = nonempty(album),
+                    _ => {}
+                }
+            }
+        }
+        if let (Some(frame_count), Some(sample_rate)) = (track_frame_count, track_sample_rate)
+            && sample_rate > 0
+        {
+            metadata.duration_seconds = Some(frame_count / u64::from(sample_rate));
+        }
 
         Ok(Self {
             format,
             decoder,
             track_id,
             finished: false,
+            metadata,
         })
+    }
+
+    /// Display metadata probed at open time (tags + duration).
+    pub fn metadata(&self) -> &TrackMetadata {
+        &self.metadata
     }
 
     /// Decodes and returns the next non-empty audio packet, or `None` at EOF.
@@ -136,6 +177,11 @@ impl AudioDecoder {
             }));
         }
     }
+}
+
+fn nonempty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 #[cfg(test)]

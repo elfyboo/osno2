@@ -35,7 +35,7 @@ wezterm.on("gui-startup", function(cmd)
     shell_pane_id = shell_pane:pane_id()
     shell_pane:split {
         direction = "Top",
-        size = 8,
+        size = 10,
         args = status_args,
     }
     shell_pane:activate()

@@ -8,6 +8,7 @@
 use std::{error::Error, io::Write, path::Path, thread, time::Duration};
 
 use super::{
+    decoder::TrackMetadata,
     output::{AudioOutput, OutputError},
     protocol::{Command, MAX_FRAME_BYTES, Request, Response},
     runtime::create_node,
@@ -25,6 +26,19 @@ pub trait AudioSink {
     fn resume(&mut self) -> Result<(), String>;
     fn stop(&mut self);
     fn status(&self) -> PlaybackStatus;
+    /// Playback position in whole seconds. Defaults to 0 for sinks
+    /// that cannot report it (test fakes).
+    fn position_seconds(&self) -> u64 {
+        0
+    }
+    /// Total track duration in whole seconds, 0 when unknown.
+    fn duration_seconds(&self) -> u64 {
+        0
+    }
+    /// Display metadata for the loaded track, default when unknown.
+    fn metadata(&self) -> TrackMetadata {
+        TrackMetadata::default()
+    }
 }
 
 #[derive(Default)]
@@ -90,6 +104,31 @@ impl AudioSink for CpalAudioSink {
             .as_ref()
             .map_or(PlaybackStatus::Stopped, AudioOutput::status)
     }
+
+    fn position_seconds(&self) -> u64 {
+        self.output
+            .as_ref()
+            .map_or(0, AudioOutput::position_seconds)
+    }
+
+    fn duration_seconds(&self) -> u64 {
+        self.output
+            .as_ref()
+            .map_or(0, AudioOutput::duration_seconds)
+    }
+
+    fn metadata(&self) -> TrackMetadata {
+        self.output
+            .as_ref()
+            .and_then(|output| output.metadata().cloned())
+            .unwrap_or_default()
+    }
+}
+
+/// Display-only metadata must not break the `key=value;key=value`
+/// status framing, so its separators are flattened to spaces.
+fn sanitize_status_field(value: &str) -> String {
+    value.replace([';', '='], " ")
 }
 
 fn output_error_message(error: OutputError) -> String {
@@ -164,7 +203,20 @@ impl<S: AudioSink> PlaybackController<S> {
             PlaybackStatus::Playing => "playing",
         };
         match &self.current_track {
-            Some(track) => format!("state={status};track={track}"),
+            // Field order is a wire contract with the Model/UI parsers:
+            // `track=` stays LAST because paths may contain ';'.
+            // Metadata values are sanitized to the same alphabet.
+            Some(track) => {
+                let metadata = self.sink.metadata();
+                format!(
+                    "state={status};pos={position};dur={duration};title={title};artist={artist};album={album};track={track}",
+                    position = self.sink.position_seconds(),
+                    duration = self.sink.duration_seconds(),
+                    title = sanitize_status_field(metadata.title.as_deref().unwrap_or_default()),
+                    artist = sanitize_status_field(metadata.artist.as_deref().unwrap_or_default()),
+                    album = sanitize_status_field(metadata.album.as_deref().unwrap_or_default()),
+                )
+            }
             None => format!("state={status}"),
         }
     }
@@ -284,17 +336,17 @@ mod tests {
                     },
                 ))
                 .result,
-            Ok("state=playing;track=song.wav".to_owned())
+            Ok("state=playing;pos=0;dur=0;title=;artist=;album=;track=song.wav".to_owned())
         );
         assert_eq!(
             controller.handle_request(request(2, Command::Pause)).result,
-            Ok("state=paused;track=song.wav".to_owned())
+            Ok("state=paused;pos=0;dur=0;title=;artist=;album=;track=song.wav".to_owned())
         );
         assert_eq!(
             controller
                 .handle_request(request(3, Command::Resume))
                 .result,
-            Ok("state=playing;track=song.wav".to_owned())
+            Ok("state=playing;pos=0;dur=0;title=;artist=;album=;track=song.wav".to_owned())
         );
         assert_eq!(
             controller.handle_request(request(4, Command::Stop)).result,
@@ -314,7 +366,7 @@ mod tests {
 
         assert_eq!(
             response.result,
-            Ok("state=paused;track=restored.wav".to_owned())
+            Ok("state=paused;pos=0;dur=0;title=;artist=;album=;track=restored.wav".to_owned())
         );
     }
 

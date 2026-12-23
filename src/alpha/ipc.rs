@@ -16,10 +16,19 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use iceoryx2::{port::publisher::Publisher, port::subscriber::Subscriber};
+
 use super::{
     protocol::{Command, MAX_FRAME_BYTES, Request, Response},
     runtime::create_node,
+    spectrum::SPECTRUM_BAND_COUNT,
 };
+
+/// Publish/subscribe topic carrying spectrum band levels from the
+/// Playback process (publisher) to the status UI (subscriber). This is
+/// deliberately not request/response: the Model stays off the realtime
+/// path, and the UI simply drains the latest frame each render tick.
+pub const VISUALIZER_SERVICE_NAME: &str = "osno2/visualizer";
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -198,6 +207,65 @@ pub fn next_request_id() -> u64 {
         (u64::from(std::process::id()) << 32) ^ time_nanos.rotate_left(17)
     });
     seed.wrapping_add(REQUEST_ID_COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Publishes spectrum band levels to the visualizer topic. Owned by the
+/// Playback decoder worker; sending with no subscriber is a no-op in
+/// iceoryx2, so this never blocks audio work.
+pub struct VisualizerPublisher {
+    publisher: Publisher<iceoryx2::service::ipc::Service, [u8; SPECTRUM_BAND_COUNT], ()>,
+}
+
+impl VisualizerPublisher {
+    pub fn publish_band_levels(&mut self, band_levels: &[u8; SPECTRUM_BAND_COUNT]) {
+        let _ = self.publisher.send_copy(*band_levels);
+    }
+}
+
+/// Creates the visualizer publisher. The caller decides the failure
+/// policy (the Playback sink treats failure as "no visualizer", never
+/// as a playback error).
+pub fn create_visualizer_publisher(service_name: &str) -> IpcResult<VisualizerPublisher> {
+    let node = create_node()?;
+    let name = service_name.try_into()?;
+    let service = node
+        .service_builder(&name)
+        .publish_subscribe::<[u8; SPECTRUM_BAND_COUNT]>()
+        .open_or_create()?;
+    let publisher = service.publisher_builder().create()?;
+    Ok(VisualizerPublisher { publisher })
+}
+
+/// Subscribes to the visualizer topic (status UI side).
+pub struct VisualizerSubscriber {
+    subscriber: Subscriber<iceoryx2::service::ipc::Service, [u8; SPECTRUM_BAND_COUNT], ()>,
+}
+
+impl VisualizerSubscriber {
+    /// Drains every queued frame and returns only the newest one —
+    /// intermediate frames are stale by the time a 100 ms render tick
+    /// looks at them.
+    pub fn receive_latest_band_levels(&mut self) -> IpcResult<Option<[u8; SPECTRUM_BAND_COUNT]>> {
+        let mut latest_band_levels = None;
+        while let Some(sample) = self.subscriber.receive()? {
+            latest_band_levels = Some(*sample);
+        }
+        Ok(latest_band_levels)
+    }
+}
+
+/// Creates the visualizer subscriber. Fails explicitly if the service
+/// is unavailable; the UI treats that as "no spectrum yet" and retries
+/// on its poll loop.
+pub fn create_visualizer_subscriber(service_name: &str) -> IpcResult<VisualizerSubscriber> {
+    let node = create_node()?;
+    let name = service_name.try_into()?;
+    let service = node
+        .service_builder(&name)
+        .publish_subscribe::<[u8; SPECTRUM_BAND_COUNT]>()
+        .open_or_create()?;
+    let subscriber = service.subscriber_builder().create()?;
+    Ok(VisualizerSubscriber { subscriber })
 }
 
 pub fn print_status(service_name: &str) -> IpcResult<()> {

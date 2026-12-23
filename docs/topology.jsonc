@@ -41,10 +41,10 @@
     },
     {
       "name": "status-ui",
-      "role": "passive top-pane renderer",
-      "source": "src/alpha/ui.rs",
+      "role": "passive top-pane renderer (VisualContainer component tree)",
+      "source": "src/ui/ (mod.rs runner; visual_container, visual_box, spectrum_visualizer, track_metadata, track_bar, status_indicators, panel_status)",
       "invocation": "osno2 --alpha-ui (hidden, spawned by WezTerm Lua)",
-      "responsibilities": ["poll Model snapshot every 750ms (heartbeat = lease renewal)", "render status pane; take no input"]
+      "responsibilities": ["poll Model snapshot every 750ms (heartbeat = lease renewal)", "render at 100ms tick; take no input", "subscribe to spectrum pub/sub (osno2/visualizer); VisualBox shows bars while playing, shimmer otherwise"]
     },
     {
       "name": "cli-controller",
@@ -58,8 +58,9 @@
     "transport": "iceoryx2 0.10.1 request/response, byte-slice payloads",
     "protocol": "src/alpha/protocol.rs (v1: bounded 32KiB versioned frames, fail-closed)",
     "services": {
-      "osno2/model": "CLI + UI -> Model",
-      "osno2/playback": "Model -> Playback"
+      "osno2/model": "CLI + UI -> Model (request/response)",
+      "osno2/playback": "Model -> Playback (request/response)",
+      "osno2/visualizer": "Playback -> UI spectrum band levels [u8;16] (publish/subscribe, ~30fps)"
     },
     "runtimeDir": "%LOCALAPPDATA%/osno2/data/ipc (platform data dir; override OSNO2_IPC_RUNTIME_DIR)",
     "planned": "session-token authentication + typed sources + structured status (protocol v2, roadmap Phase 2/3)"

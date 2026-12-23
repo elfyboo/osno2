@@ -8,6 +8,7 @@
 
 pub mod alpha;
 pub mod config;
+pub mod ui;
 
 /// Test-only helpers, shared by unit tests in this crate, tests in the
 /// binary crate, and integration tests. Not part of the product surface.

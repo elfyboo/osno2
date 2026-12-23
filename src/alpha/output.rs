@@ -9,10 +9,10 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cpal::{
@@ -26,7 +26,9 @@ use ringbuf::{
 use thiserror::Error;
 
 use super::{
-    decoder::{AudioDecoder as FileDecoder, DecodeError},
+    decoder::{AudioDecoder as FileDecoder, DecodeError, TrackMetadata},
+    ipc::{VisualizerPublisher, create_visualizer_publisher},
+    spectrum::SpectrumAnalyzer,
     state::PlaybackStatus,
 };
 
@@ -77,6 +79,7 @@ pub struct AudioOutput {
     stream: Option<cpal::Stream>,
     control: Option<Arc<PlaybackControl>>,
     worker: Option<JoinHandle<()>>,
+    current_track_metadata: Option<TrackMetadata>,
 }
 
 impl AudioOutput {
@@ -110,6 +113,7 @@ impl AudioOutput {
             stream: None,
             control: None,
             worker: None,
+            current_track_metadata: None,
         })
     }
 
@@ -130,6 +134,7 @@ impl AudioOutput {
         initial_state: u8,
     ) -> Result<(), OutputError> {
         let decoder = FileDecoder::open(path)?;
+        let track_metadata = decoder.metadata().clone();
         self.stop();
 
         let control = Arc::new(PlaybackControl::new(initial_state));
@@ -143,18 +148,26 @@ impl AudioOutput {
         let worker = thread::Builder::new()
             .name("osno2-audio-decoder".to_owned())
             .spawn(move || {
+                // Created on the worker thread: iceoryx2 publishers are
+                // not Send. The visualizer is an observability
+                // side-channel, never a playback dependency — if the
+                // topic cannot be created, decode runs unpublished.
+                let visualizer_publisher =
+                    create_visualizer_publisher(super::ipc::VISUALIZER_SERVICE_NAME).ok();
                 decode_to_ring(
                     decoder,
                     &mut producer,
                     output_sample_rate,
                     output_channels,
                     worker_control,
+                    visualizer_publisher,
                 );
             })?;
 
         self.stream = Some(stream);
         self.control = Some(control);
         self.worker = Some(worker);
+        self.current_track_metadata = Some(track_metadata);
         Ok(())
     }
 
@@ -193,6 +206,33 @@ impl AudioOutput {
             let _ = worker.join();
         }
         self.control = None;
+        self.current_track_metadata = None;
+    }
+
+    /// Metadata probed from the currently loaded track, if any.
+    pub fn metadata(&self) -> Option<&TrackMetadata> {
+        self.current_track_metadata.as_ref()
+    }
+
+    /// Playback position in whole seconds (samples actually consumed
+    /// by the CPAL callback, so pauses do not advance it).
+    pub fn position_seconds(&self) -> u64 {
+        let Some(control) = &self.control else {
+            return 0;
+        };
+        let samples_per_second = u64::from(self.output_sample_rate) * self.output_channels as u64;
+        if samples_per_second == 0 {
+            return 0;
+        }
+        control.samples_consumed.load(Ordering::Relaxed) / samples_per_second
+    }
+
+    /// Total track duration in whole seconds, 0 when unknown.
+    pub fn duration_seconds(&self) -> u64 {
+        self.current_track_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.duration_seconds)
+            .unwrap_or(0)
     }
 
     pub fn status(&self) -> PlaybackStatus {
@@ -292,6 +332,9 @@ struct PlaybackControl {
     worker_reached_eof: AtomicBool,
     complete: AtomicBool,
     failed: AtomicBool,
+    /// Interleaved samples popped by the CPAL callback; the UI derives
+    /// playback position from this rather than from decode progress.
+    samples_consumed: AtomicU64,
     error: Mutex<Option<String>>,
 }
 
@@ -303,6 +346,7 @@ impl PlaybackControl {
             worker_reached_eof: AtomicBool::new(false),
             complete: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            samples_consumed: AtomicU64::new(0),
             error: Mutex::new(None),
         }
     }
@@ -329,9 +373,13 @@ where
                 return;
             }
 
+            let mut consumed_this_callback: u64 = 0;
             for sample in output {
                 match consumer.try_pop() {
-                    Some(value) => *sample = convert_sample::<T>(value),
+                    Some(value) => {
+                        *sample = convert_sample::<T>(value);
+                        consumed_this_callback += 1;
+                    }
                     None => {
                         *sample = convert_sample::<T>(0.0);
                         if callback_control.worker_done.load(Ordering::Acquire)
@@ -341,6 +389,11 @@ where
                         }
                     }
                 }
+            }
+            if consumed_this_callback > 0 {
+                callback_control
+                    .samples_consumed
+                    .fetch_add(consumed_this_callback, Ordering::Relaxed);
             }
         },
         move |error| {
@@ -375,14 +428,19 @@ fn supports_sample_format(format: SampleFormat) -> bool {
     )
 }
 
+const VISUALIZER_PUBLISH_INTERVAL: Duration = Duration::from_millis(33);
+
 fn decode_to_ring(
     mut decoder: FileDecoder,
     producer: &mut HeapProd<f32>,
     output_sample_rate: u32,
     output_channels: usize,
     control: Arc<PlaybackControl>,
+    mut visualizer_publisher: Option<VisualizerPublisher>,
 ) {
     let mut resampler: Option<StreamingResampler> = None;
+    let mut spectrum_analyzer = SpectrumAnalyzer::new(output_sample_rate);
+    let mut last_visualizer_publish = Instant::now() - VISUALIZER_PUBLISH_INTERVAL;
 
     loop {
         if control.state.load(Ordering::Acquire) == STATE_STOPPED {
@@ -438,6 +496,14 @@ fn decode_to_ring(
                         if !push_samples(producer, &initial_output, &control) {
                             break;
                         }
+                        publish_visualizer_levels_if_due(
+                            &mut spectrum_analyzer,
+                            &mut visualizer_publisher,
+                            &initial_output,
+                            output_channels,
+                            &control,
+                            &mut last_visualizer_publish,
+                        );
                         resampler = Some(new_resampler);
                         continue;
                     }
@@ -460,6 +526,14 @@ fn decode_to_ring(
                 if !push_samples(producer, &output, &control) {
                     break;
                 }
+                publish_visualizer_levels_if_due(
+                    &mut spectrum_analyzer,
+                    &mut visualizer_publisher,
+                    &output,
+                    output_channels,
+                    &control,
+                    &mut last_visualizer_publish,
+                );
             }
             Ok(None) => {
                 if let Some(resampler) = &mut resampler {
@@ -481,6 +555,34 @@ fn decode_to_ring(
     }
 
     control.worker_done.store(true, Ordering::Release);
+}
+
+/// Feeds resampled output-rate samples to the spectrum analyzer and
+/// publishes at most once per `VISUALIZER_PUBLISH_INTERVAL`, only while
+/// actually playing (paused audio must not animate bars).
+fn publish_visualizer_levels_if_due(
+    spectrum_analyzer: &mut SpectrumAnalyzer,
+    visualizer_publisher: &mut Option<VisualizerPublisher>,
+    output_samples: &[f32],
+    output_channels: usize,
+    control: &PlaybackControl,
+    last_visualizer_publish: &mut Instant,
+) {
+    let Some(band_levels) =
+        spectrum_analyzer.push_interleaved_samples(output_samples, output_channels)
+    else {
+        return;
+    };
+    if control.state.load(Ordering::Acquire) != STATE_PLAYING {
+        return;
+    }
+    if last_visualizer_publish.elapsed() < VISUALIZER_PUBLISH_INTERVAL {
+        return;
+    }
+    if let Some(publisher) = visualizer_publisher {
+        publisher.publish_band_levels(&band_levels);
+        *last_visualizer_publish = Instant::now();
+    }
 }
 
 fn push_samples(producer: &mut HeapProd<f32>, samples: &[f32], control: &PlaybackControl) -> bool {

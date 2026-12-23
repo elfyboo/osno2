@@ -11,7 +11,7 @@ launcher: "Launcher\nsession supervisor\nsrc/launcher.rs" {
 wezterm: "Dedicated WezTerm window\nassets/wezterm.lua (gui-startup)" {
   style.fill: "#ffe9c9"
 }
-status_ui: "Status UI pane\npassive, polls 750ms\nsrc/alpha/ui.rs" {
+status_ui: "Status UI pane (VisualContainer)\ncomponents in src/ui/\nVisualBox · TrackMetadata · TrackBar" {
   style.fill: "#e6f4e6"
 }
 shell: "Native shell pane\n(user's real shell)"
@@ -42,6 +42,7 @@ model -> playback: "playback intents\n(request/response)"
 playback -> model: "ACTUAL reported status"
 model -> redb: "read/write\n(single writer)"
 playback -> audio_device: "PCM via CPAL\nring buffer"
+playback -> status_ui: "spectrum [u8;16] pub/sub ~30fps\nosno2/visualizer topic"
 wezterm -> model: "shell-pane loss (update-status polling)\n-> ShellAborted" {
   style.stroke-dash: 3
 }

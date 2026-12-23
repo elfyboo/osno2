@@ -198,7 +198,7 @@ fn model_and_playback_processes_honor_ui_and_shell_lifecycle_events() {
     .expect("send UI heartbeat to Model");
     assert_eq!(
         heartbeat.result,
-        Ok("state=stopped;session=running;ui=connected".to_owned())
+        Ok("state=stopped;session=running;ui=connected;pos=0;dur=0".to_owned())
     );
 
     let aborted = request_command(
@@ -212,7 +212,7 @@ fn model_and_playback_processes_honor_ui_and_shell_lifecycle_events() {
     .expect("notify Model that shell exited");
     assert_eq!(
         aborted.result,
-        Ok("state=stopped;session=aborted;ui=connected".to_owned())
+        Ok("state=stopped;session=aborted;ui=connected;pos=0;dur=0".to_owned())
     );
 
     let snapshot = request_command(
@@ -226,7 +226,10 @@ fn model_and_playback_processes_honor_ui_and_shell_lifecycle_events() {
     .expect("request status after shell exit");
     assert_eq!(
         snapshot,
-        Response::success(103, "state=stopped;session=aborted;ui=connected")
+        Response::success(
+            103,
+            "state=stopped;session=aborted;ui=connected;pos=0;dur=0"
+        )
     );
 
     let shutdown = request_command(
